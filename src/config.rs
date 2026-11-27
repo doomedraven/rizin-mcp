@@ -63,6 +63,9 @@ pub struct ServerConfig {
     /// (`open_file`, `compare_file`, `flirt_*`, `save_project`) must reside
     /// within. Empty means unrestricted (the default).
     pub allowed_roots: Vec<PathBuf>,
+    /// Maximum number of concurrent live sessions (pipe backend; the in-process
+    /// API backend always allows at most one live core at a time).
+    pub max_sessions: usize,
 }
 
 impl Default for ServerConfig {
@@ -81,6 +84,7 @@ impl Default for ServerConfig {
             default_limit: 100,
             sigdb_path: None,
             allowed_roots: Vec::new(),
+            max_sessions: 8,
         }
     }
 }
