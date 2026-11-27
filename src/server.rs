@@ -26,8 +26,8 @@ use crate::session::{AnalysisLevel, SessionManager};
 use crate::status::CmdStatus;
 use crate::util::{
     at_suffix, clamp_count, gadget_matches_exactly, parse_hex_bytes, parse_instructions,
-    parse_rop_query, quote_arg, to_hex, validate_algo, validate_flag_name, validate_location,
-    validate_number, validate_path,
+    parse_rop_query, quote_arg, to_hex, validate_algo, validate_contained_path, validate_flag_name,
+    validate_location, validate_number, validate_project_extension,
 };
 
 /// Resources exposed by the server: `(uri, display name, rizin JSON command)`.
@@ -259,6 +259,58 @@ impl RizinServer {
             return Err(RizinError::NoFileOpen.to_error_data());
         }
         Ok(())
+    }
+
+    /// Validate a filesystem path argument (non-empty, bounded length, within
+    /// `--allowed-root` when configured) and return it double-quoted for Rizin.
+    fn check_file_arg(&self, path: &str) -> Result<String, ErrorData> {
+        if path.is_empty() || path.len() > 4096 {
+            return Err(RizinError::InvalidArgument {
+                arg: path.to_string(),
+                reason: "path is empty or too long".into(),
+            }
+            .to_error_data());
+        }
+        validate_contained_path(path, &self.manager.config().allowed_roots).mcp()?;
+        quote_arg(path).mcp()
+    }
+
+    /// Format a resource JSON value within `max_output_bytes`.
+    ///
+    /// Arrays are paginated with [`Page::ALL`]; `rizin://disasm/` objects have
+    /// their `ops` array paginated to fit; oversized non-array objects are
+    /// rejected with a clear hint.
+    fn format_resource(&self, uri: &str, mut value: Value) -> Result<String, ErrorData> {
+        let max = self.manager.config().max_output_bytes;
+        if uri.starts_with("rizin://disasm/")
+            && let Some(Value::Array(ops)) = value.get_mut("ops").map(Value::take)
+        {
+            let rest = serde_json::to_string(&value).map_or(0, |s| s.len()) + 256;
+            let budget = max.saturating_sub(rest);
+            let mut page = paginate(ops, Page::ALL, budget);
+            value["ops"] = page["items"].take();
+            if let Some(obj) = page.as_object_mut() {
+                obj.remove("items");
+            }
+            value["ops_page"] = page;
+        }
+        if let Value::Array(items) = value {
+            let paged = paginate(items, Page::ALL, max);
+            return Ok(serde_json::to_string(&paged).unwrap_or_else(|_| paged.to_string()));
+        }
+        let compact = serde_json::to_string(&value).unwrap_or_else(|_| value.to_string());
+        if compact.len() > max {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "resource {uri} is {} bytes, over the {max}-byte output limit; \
+                     use the paged tools instead, or raise the server's --max-output-bytes",
+                    compact.len()
+                ),
+                None,
+            ));
+        }
+        let pretty = serde_json::to_string_pretty(&value).unwrap_or_else(|_| compact.clone());
+        Ok(if pretty.len() <= max { pretty } else { compact })
     }
 
     /// Run a command that changes state, failing also when Rizin logs an
@@ -1079,10 +1131,7 @@ impl RizinServer {
         let mut strings = Vec::new();
         let mut string_refs = 0;
         for to in refs("datarefs", "DATA") {
-            let Some((start, _, entry)) = table
-                .iter()
-                .find(|(start, size, _)| (*start..start + size).contains(&to))
-            else {
+            let Some((start, entry)) = find_string_in_table(&table, to) else {
                 continue;
             };
             string_refs += 1;
@@ -1090,17 +1139,20 @@ impl RizinServer {
                 continue;
             }
             let text = entry.get("string").and_then(Value::as_str).unwrap_or("");
-            let offset = (to - start) as usize;
+            let offset_u64 = to - start;
             let ascii = matches!(
                 entry.get("type").and_then(Value::as_str),
                 Some("ascii" | "utf8")
             );
             // The referenced tail, when byte offsets are character offsets.
-            let tail = text.get(offset..).filter(|_| ascii);
+            let tail = usize::try_from(offset_u64)
+                .ok()
+                .and_then(|o| text.get(o..))
+                .filter(|_| ascii);
             strings.push(json!({
                 "addr": format!("0x{to:x}"),
                 "string": tail.unwrap_or(text),
-                "offset_in_string": if tail.is_some() { 0 } else { offset },
+                "offset_in_string": if tail.is_some() { 0 } else { offset_u64 },
             }));
         }
 
@@ -1712,7 +1764,8 @@ impl RizinServer {
             )
             .to_error_data());
         }
-        let path = quote_arg(&p.path).mcp()?;
+        let path = self.check_file_arg(&p.path)?;
+        validate_project_extension(&p.path).mcp()?;
         let out = self.manager.exec(&format!("Ps {path}")).await.mcp()?;
         crate::backend::check(&format!("Ps {path}"), out).mcp()?;
         let bytes = std::fs::metadata(&p.path).map(|m| m.len()).map_err(|e| {
@@ -2066,12 +2119,12 @@ impl RizinServer {
         &self,
         Parameters(p): Parameters<FlirtFileParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let path = validate_path(&p.path).mcp()?;
+        let quoted = self.check_file_arg(&p.path)?;
         // `Fs` takes a glob; a plain path must exist.
-        if !path.contains(['*', '?', '[']) && !std::path::Path::new(&path).is_file() {
-            return Err(RizinError::FileNotFound(path).to_error_data());
+        if !p.path.contains(['*', '?', '[']) && !std::path::Path::new(&p.path).is_file() {
+            return Err(RizinError::FileNotFound(p.path).to_error_data());
         }
-        let cmd = format!("Fs {path}");
+        let cmd = format!("Fs {quoted}");
         let out = self.manager.exec(&cmd).await.mcp()?;
         let out = crate::backend::check(&cmd, out).mcp()?;
         // `Fs` reports success even when it cannot read a file, saying so only
@@ -2096,7 +2149,7 @@ impl RizinServer {
             .nth(1)
             .and_then(|n| n.parse::<u64>().ok());
         Ok(self.json_result(json!({
-            "path": path,
+            "path": p.path,
             "matched_functions": matched,
             "output": out.output.trim(),
         })))
@@ -2112,8 +2165,8 @@ impl RizinServer {
         &self,
         Parameters(p): Parameters<FlirtFileParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let path = validate_path(&p.path).mcp()?;
-        let out = self.manager.cmd(&format!("Fd {path}")).await.mcp()?;
+        let quoted = self.check_file_arg(&p.path)?;
+        let out = self.manager.cmd(&format!("Fd {quoted}")).await.mcp()?;
         if out.trim().is_empty() {
             return Err(RizinError::InvalidArgument {
                 arg: p.path,
@@ -2149,10 +2202,10 @@ impl RizinServer {
         if !self.manager.state().await.open {
             return Err(RizinError::NoFileOpen.to_error_data());
         }
-        let path = validate_path(&p.path).mcp()?;
-        let out = self.manager.cmd(&format!("Fc {path}")).await.mcp()?;
+        let quoted = self.check_file_arg(&p.path)?;
+        let out = self.manager.cmd(&format!("Fc {quoted}")).await.mcp()?;
         Ok(self.text_result(if out.trim().is_empty() {
-            format!("Created FLIRT signature file at {path}.")
+            format!("Created FLIRT signature file at {}.", p.path)
         } else {
             out
         }))
@@ -2309,11 +2362,11 @@ impl RizinServer {
         &self,
         Parameters(p): Parameters<CompareFileParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let path = validate_path(&p.path).mcp()?;
+        let quoted = self.check_file_arg(&p.path)?;
         let suffix = at_suffix(&p.at).mcp()?;
         Ok(self.listing(
             self.manager
-                .cmdj(&format!("cfj {path}{suffix}"))
+                .cmdj(&format!("cfj {quoted}{suffix}"))
                 .await
                 .mcp()?,
             &p.page,
@@ -2756,14 +2809,26 @@ impl ServerHandler for RizinServer {
                 Some(json!({ "uri": uri })),
             ));
         };
-        let pretty = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
-        Ok(ReadResourceResult::new(vec![ResourceContents::text(pretty, uri)]).into())
+        let body = self.format_resource(uri, value)?;
+        Ok(ReadResourceResult::new(vec![ResourceContents::text(body, uri)]).into())
     }
 }
 
 // ---------------------------------------------------------------------------
 // Result helpers
 // ---------------------------------------------------------------------------
+
+/// Find the string entry in `table` (`(vaddr, size, entry)`) whose half-open
+/// range `[start, start + size)` contains `addr`, without overflowing `u64`.
+fn find_string_in_table<'a>(
+    table: &'a [(u64, u64, &'a Value)],
+    addr: u64,
+) -> Option<(u64, &'a Value)> {
+    table
+        .iter()
+        .find(|(start, size, _)| (*start..start.saturating_add(*size)).contains(&addr))
+        .map(|(start, _, entry)| (*start, *entry))
+}
 
 /// Make `value` a valid `structuredContent`, which MCP requires to be a JSON
 /// object: arrays become `{"items": [...]}`, other non-objects
@@ -3080,5 +3145,63 @@ mod tests {
             ..Default::default()
         });
         assert!(server.ensure_debug().await.is_err());
+    }
+
+    #[test]
+    fn find_string_in_table_handles_u64_max_without_overflow() {
+        let s1 = json!({"string": "edge"});
+        let s2 = json!({"string": "near_max"});
+        let table = vec![(u64::MAX, 16, &s1), (u64::MAX - 4, 16, &s2)];
+        // Half-open [u64::MAX, u64::MAX) is empty; must not panic.
+        assert!(find_string_in_table(&table, u64::MAX).is_none());
+        // [u64::MAX - 4, u64::MAX) contains u64::MAX - 2 without overflow.
+        let hit = find_string_in_table(&table, u64::MAX - 2).expect("near_max hit");
+        assert_eq!(hit.0, u64::MAX - 4);
+        assert_eq!(hit.1["string"], "near_max");
+    }
+
+    #[test]
+    fn format_resource_enforces_max_output_bytes() {
+        let server = RizinServer::new(ServerConfig {
+            max_output_bytes: 256,
+            ..Default::default()
+        });
+
+        // Large array resource is paginated to stay within the budget.
+        let many: Vec<Value> = (0..50)
+            .map(|i| json!({"string": format!("benign_string_{i:04}")}))
+            .collect();
+        let body = server
+            .format_resource("rizin://strings", Value::Array(many))
+            .expect("array resource should paginate");
+        assert!(body.len() <= 256 + 160, "body len {}", body.len());
+        let parsed: Value = serde_json::from_str(&body).expect("valid json");
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["total"], 50);
+
+        // rizin://disasm/ paginates its `ops` array.
+        let ops: Vec<Value> = (0..40)
+            .map(|i| json!({"offset": i, "opcode": "nop"}))
+            .collect();
+        let disasm = server
+            .format_resource("rizin://disasm/0x0", json!({"name": "f", "ops": ops}))
+            .expect("disasm resource should paginate ops");
+        let parsed: Value = serde_json::from_str(&disasm).expect("valid json");
+        assert_eq!(parsed["ops_page"]["truncated"], true);
+
+        // Oversized non-array object is refused.
+        let err = server
+            .format_resource("rizin://info", json!({"blob": "a".repeat(512)}))
+            .expect_err("oversized object should fail");
+        assert!(err.message.contains("output limit"), "{}", err.message);
+
+        // Small object fits cleanly.
+        let small = server
+            .format_resource("rizin://info", json!({"arch": "x86"}))
+            .expect("small object");
+        assert_eq!(
+            serde_json::from_str::<Value>(&small).unwrap(),
+            json!({"arch": "x86"})
+        );
     }
 }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! Runtime configuration for the server.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Which backend the server uses to talk to Rizin.
@@ -58,6 +59,10 @@ pub struct ServerConfig {
     /// An extra FLIRT signature database directory (Rizin's
     /// `flirt.sigdb.path`), e.g. a clone of rizinorg/sigdb.
     pub sigdb_path: Option<String>,
+    /// Optional list of directories that filesystem path arguments
+    /// (`open_file`, `compare_file`, `flirt_*`, `save_project`) must reside
+    /// within. Empty means unrestricted (the default).
+    pub allowed_roots: Vec<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -75,6 +80,7 @@ impl Default for ServerConfig {
             max_output_bytes: 128 << 10, // 128 KiB, roughly 32k tokens
             default_limit: 100,
             sigdb_path: None,
+            allowed_roots: Vec::new(),
         }
     }
 }

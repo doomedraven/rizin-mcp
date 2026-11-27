@@ -3,6 +3,7 @@
 //! `rizin-mcp` binary: a Model Context Protocol server (over stdio) exposing
 //! the Rizin reverse-engineering framework.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
@@ -69,6 +70,11 @@ struct Cli {
     /// rizinorg/sigdb), for when Rizin was installed without its sigdb.
     #[arg(long, value_name = "DIR")]
     sigdb: Option<String>,
+
+    /// Restrict filesystem paths (`open_file`, `compare_file`, `flirt_*`,
+    /// `save_project`) to inside this directory. May be repeated.
+    #[arg(long = "allowed-root", value_name = "DIR")]
+    allowed_roots: Vec<PathBuf>,
 }
 
 /// Clap-facing mirror of [`AnalysisLevel`].
@@ -126,6 +132,16 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     init_tracing();
 
+    let mut allowed_roots = Vec::with_capacity(cli.allowed_roots.len());
+    for root in &cli.allowed_roots {
+        let canon = std::fs::canonicalize(root)
+            .map_err(|e| anyhow::anyhow!("invalid --allowed-root {}: {e}", root.display()))?;
+        if !canon.is_dir() {
+            anyhow::bail!("--allowed-root {} is not a directory", root.display());
+        }
+        allowed_roots.push(canon);
+    }
+
     let config = ServerConfig {
         transport: cli.transport.map(Into::into).unwrap_or_default(),
         rizin_binary: cli.rizin.clone(),
@@ -137,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
         max_output_bytes: cli.max_output_bytes,
         default_limit: cli.default_limit.max(1),
         sigdb_path: cli.sigdb.clone(),
+        allowed_roots,
         ..Default::default()
     };
 

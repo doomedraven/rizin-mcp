@@ -5,6 +5,9 @@
 //! These functions are deliberately free of I/O so they can be unit- and
 //! property-tested in isolation.
 
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+
 use crate::error::RizinError;
 
 /// Characters permitted inside an address/flag expression passed to a Rizin
@@ -128,11 +131,13 @@ pub fn validate_number(value: &str) -> Result<String, RizinError> {
     Ok(trimmed.to_string())
 }
 
-/// Validate a filesystem path used as a command argument.
+/// Validate a filesystem path used as an unquoted command argument.
 ///
-/// Spaces are allowed (the path is the remainder of the command line), but
-/// control characters and Rizin command metacharacters (`; | > < ! `` ` ``) are
-/// rejected so the path cannot break out of its command.
+/// Spaces are allowed, but control characters and Rizin command/shell
+/// metacharacters (`; | > < ! `` ` `` @ $ ~ " '`) are rejected so the path
+/// cannot break out of its command or trigger `$(...)` command substitution.
+/// Prefer [`quote_arg`] when passing paths to Rizin commands so spaces and
+/// shell metacharacters are handled verbatim.
 ///
 /// # Errors
 /// Returns [`RizinError::InvalidArgument`] for an empty path or one containing a
@@ -144,16 +149,127 @@ pub fn validate_path(path: &str) -> Result<String, RizinError> {
             reason: "path is empty or too long".into(),
         });
     }
-    if path
-        .chars()
-        .any(|c| c.is_control() || matches!(c, ';' | '|' | '>' | '<' | '!' | '`' | '@'))
-    {
+    if path.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ';' | '|' | '>' | '<' | '!' | '`' | '@' | '$' | '~' | '"' | '\''
+            )
+    }) {
         return Err(RizinError::InvalidArgument {
             arg: path.to_string(),
             reason: "path contains a control or command metacharacter".into(),
         });
     }
     Ok(path.to_string())
+}
+
+/// Verify that `path` lies within at least one directory in `allowed_roots`.
+///
+/// When `allowed_roots` is empty, any path is permitted. Otherwise every root
+/// is canonicalized, and `path` is resolved symlink-safely (canonicalizing the
+/// deepest existing ancestor when the leaf does not yet exist, e.g. for write
+/// targets or FLIRT globs, while rejecting `..` traversal in non-existent
+/// suffixes and dangling symlinks).
+///
+/// # Errors
+/// Returns [`RizinError::NotPermitted`] if `path` escapes `allowed_roots` or
+/// cannot be safely resolved against them.
+pub fn validate_contained_path(path: &str, allowed_roots: &[PathBuf]) -> Result<(), RizinError> {
+    if allowed_roots.is_empty() {
+        return Ok(());
+    }
+    let mut roots = Vec::with_capacity(allowed_roots.len());
+    for root in allowed_roots {
+        let canon = std::fs::canonicalize(root).map_err(|e| {
+            RizinError::NotPermitted(format!(
+                "configured --allowed-root '{}' is unavailable: {e}",
+                root.display()
+            ))
+        })?;
+        if !canon.is_dir() {
+            return Err(RizinError::NotPermitted(format!(
+                "configured --allowed-root '{}' is not a directory",
+                root.display()
+            )));
+        }
+        roots.push(canon);
+    }
+
+    let raw = Path::new(path);
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| RizinError::Io(e.to_string()))?
+            .join(raw)
+    };
+
+    let mut parts: Vec<Component<'_>> = abs.components().collect();
+    let mut tail: Vec<OsString> = Vec::new();
+    let resolved = loop {
+        if parts.is_empty() {
+            return Err(RizinError::NotPermitted(format!(
+                "path '{path}' is outside --allowed-root"
+            )));
+        }
+        let candidate: PathBuf = parts.iter().collect();
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            let mut base = std::fs::canonicalize(&candidate).map_err(|e| {
+                RizinError::NotPermitted(format!("cannot resolve path '{path}': {e}"))
+            })?;
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            break base;
+        }
+        match parts.pop() {
+            Some(Component::Normal(seg)) => tail.push(seg.to_os_string()),
+            Some(Component::CurDir) => {}
+            Some(Component::ParentDir) => {
+                return Err(RizinError::NotPermitted(format!(
+                    "path '{path}' cannot traverse '..' through non-existent directories under --allowed-root"
+                )));
+            }
+            _ => {
+                return Err(RizinError::NotPermitted(format!(
+                    "path '{path}' is outside --allowed-root"
+                )));
+            }
+        }
+    };
+
+    if roots.iter().any(|root| resolved.starts_with(root)) {
+        Ok(())
+    } else {
+        Err(RizinError::NotPermitted(format!(
+            "path '{path}' is outside --allowed-root"
+        )))
+    }
+}
+
+/// Require a Rizin project path to end with the `.rzdb` extension.
+///
+/// Prevents project save/load operations (`Ps`/`Po`) from targeting arbitrary
+/// non-project files even when `--allow-write` is enabled.
+///
+/// # Errors
+/// Returns [`RizinError::InvalidArgument`] if `path` ends with a directory
+/// separator or does not have a `.rzdb` filename extension.
+pub fn validate_project_extension(path: &str) -> Result<(), RizinError> {
+    let valid = !path.ends_with('/')
+        && !path.ends_with('\\')
+        && Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("rzdb"));
+    if !valid {
+        return Err(RizinError::InvalidArgument {
+            arg: path.to_string(),
+            reason: "project path must end with '.rzdb'".into(),
+        });
+    }
+    Ok(())
 }
 
 /// Collapse runs of whitespace into single spaces and trim.
@@ -567,6 +683,107 @@ mod tests {
         assert!(validate_path("/tmp/x; !sh").is_err());
         assert!(validate_path("/tmp/a`b`").is_err());
         assert!(validate_path("/tmp/a@b").is_err());
+        assert!(validate_path("$(Ps /tmp/out.rzdb)").is_err());
+        assert!(validate_path("/tmp/a~grep").is_err());
+        assert!(validate_path("/tmp/\"quoted\"").is_err());
         assert!(validate_path("").is_err());
+    }
+
+    #[test]
+    fn validate_contained_path_enforces_roots() {
+        let base = std::env::temp_dir().join(format!("rizin-mcp-root-test-{}", std::process::id()));
+        let allowed = base.join("allowed");
+        let sibling = base.join("allowed_sibling");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let inside = allowed.join("sample.bin");
+        let outside = sibling.join("other.bin");
+        std::fs::write(&inside, b"ok").unwrap();
+        std::fs::write(&outside, b"no").unwrap();
+
+        let roots = vec![allowed.clone()];
+
+        // Existing file, future write target, and glob inside allowed root pass.
+        assert!(validate_contained_path(&inside.to_string_lossy(), &roots).is_ok());
+        assert!(
+            validate_contained_path(&allowed.join("new.rzdb").to_string_lossy(), &roots).is_ok()
+        );
+        assert!(validate_contained_path(&allowed.join("*.pat").to_string_lossy(), &roots).is_ok());
+
+        // Sibling prefix and `..` escapes are rejected.
+        assert!(matches!(
+            validate_contained_path(&outside.to_string_lossy(), &roots),
+            Err(RizinError::NotPermitted(_))
+        ));
+        assert!(matches!(
+            validate_contained_path(
+                &allowed
+                    .join("../allowed_sibling/other.bin")
+                    .to_string_lossy(),
+                &roots
+            ),
+            Err(RizinError::NotPermitted(_))
+        ));
+        assert!(matches!(
+            validate_contained_path(
+                &allowed
+                    .join("nonexistent/../../allowed_sibling/x")
+                    .to_string_lossy(),
+                &roots
+            ),
+            Err(RizinError::NotPermitted(_))
+        ));
+
+        // Symlinks pointing outside allowed root (live or dangling) are rejected.
+        #[cfg(unix)]
+        {
+            let link_out = allowed.join("escape_link");
+            let _ = std::fs::remove_file(&link_out);
+            std::os::unix::fs::symlink(&outside, &link_out).unwrap();
+            assert!(matches!(
+                validate_contained_path(&link_out.to_string_lossy(), &roots),
+                Err(RizinError::NotPermitted(_))
+            ));
+
+            let link_dangling = allowed.join("dangling_link");
+            let _ = std::fs::remove_file(&link_dangling);
+            std::os::unix::fs::symlink(sibling.join("missing.bin"), &link_dangling).unwrap();
+            assert!(matches!(
+                validate_contained_path(&link_dangling.to_string_lossy(), &roots),
+                Err(RizinError::NotPermitted(_))
+            ));
+        }
+
+        // Empty allowed_roots leaves paths unrestricted.
+        assert!(validate_contained_path(&outside.to_string_lossy(), &[]).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_project_extension_requires_rzdb() {
+        assert!(validate_project_extension("/tmp/sample.rzdb").is_ok());
+        assert!(validate_project_extension("/tmp/my project.RZDB").is_ok());
+        assert!(validate_project_extension("analysis.rzdb").is_ok());
+
+        for bad in [
+            "",
+            ".rzdb",
+            "/tmp/.rzdb",
+            "/tmp/.bashrc",
+            "/tmp/sample.txt",
+            "/tmp/sample.rzdb.bak",
+            "/tmp/sample.rzdb/",
+            r"C:\tmp\sample.rzdb\",
+        ] {
+            assert!(
+                matches!(
+                    validate_project_extension(bad),
+                    Err(RizinError::InvalidArgument { .. })
+                ),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }

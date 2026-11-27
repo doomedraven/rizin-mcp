@@ -6,7 +6,7 @@
 
 use rizin_mcp::RizinServer;
 use rizin_mcp::config::{ServerConfig, Transport};
-use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::model::{CallToolRequestParams, CallToolResult, ReadResourceRequestParams};
 use rmcp::service::{RoleClient, RunningService, ServiceError};
 use rmcp::{ErrorData, ServiceExt};
 use serde_json::{Value, json};
@@ -1230,4 +1230,241 @@ async fn optional_components_explain_themselves() {
             "{t:?}: {applied}"
         );
     }
+}
+
+#[tokio::test]
+async fn security_hardening_and_resource_bounds() {
+    let base = std::env::temp_dir().join(format!("rizin-mcp-sec-test-{}", std::process::id()));
+    let allowed = base.join("allowed");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&allowed).unwrap();
+
+    // Benign synthetic binary with 120 ASCII strings (~4.5 KiB).
+    let mut strings_blob = Vec::new();
+    for i in 0..120 {
+        strings_blob.extend_from_slice(
+            format!("BENIGN_SAMPLE_STRING_ITEM_{i:04}_PADDING_DATA\0").as_bytes(),
+        );
+    }
+    let sample = allowed.join("sample_strings.bin");
+    std::fs::write(&sample, &strings_blob).unwrap();
+
+    let space_file = allowed.join("benign file with spaces.bin");
+    let mut space_blob = strings_blob.clone();
+    space_blob[0] = b'X';
+    std::fs::write(&space_file, &space_blob).unwrap();
+
+    let injected_rzdb = base.join("injected.rzdb");
+
+    for t in transports() {
+        let s = Session::start(t, |c| {
+            c.allow_raw = false;
+            c.allow_write = false;
+            c.allow_debug = false;
+            c.max_output_bytes = 512;
+        })
+        .await;
+
+        s.ok(
+            "open_file",
+            json!({ "path": sample.to_string_lossy(), "analysis": "none" }),
+        )
+        .await;
+
+        // 1a. Quoted path prevents Rizin `$(...)` command substitution in `Fd`.
+        let payload = format!("$(Ps {})", injected_rzdb.display());
+        assert!(
+            s.call("flirt_dump", json!({ "path": payload }))
+                .await
+                .is_err(),
+            "{t:?}: nonexistent literal path must fail"
+        );
+        assert!(
+            !injected_rzdb.exists(),
+            "{t:?}: $(Ps ...) must not execute via flirt_dump"
+        );
+
+        // 1b. Valid filesystem paths with spaces work in `compare_file`.
+        let cmp = s
+            .ok(
+                "compare_file",
+                json!({ "path": space_file.to_string_lossy(), "at": "0x0" }),
+            )
+            .await;
+        assert!(
+            !cmp["diff_bytes"].as_array().expect("diff_bytes").is_empty(),
+            "{t:?}: {cmp}"
+        );
+
+        // 2. `read_resource` honors `max_output_bytes`.
+        let rr = s
+            .client
+            .read_resource(ReadResourceRequestParams::new("rizin://strings"))
+            .await
+            .expect("read_resource");
+        let text = match &rr.contents[0] {
+            rmcp::model::ResourceContents::TextResourceContents { text, .. } => text.as_str(),
+            other => panic!("{t:?}: expected text resource, got {other:?}"),
+        };
+        assert!(
+            text.len() <= 512 + 256,
+            "{t:?}: rizin://strings exceeded budget: {} bytes",
+            text.len()
+        );
+        let parsed: Value = serde_json::from_str(text).expect("valid json");
+        assert_eq!(parsed["truncated"], true, "{t:?}: {parsed}");
+
+        // 3. Debug and network URIs are blocked under --no-raw / without --allow-debug.
+        for blocked_uri in [
+            "dbg:///usr/bin/true",
+            "self://",
+            "http://127.0.0.1:1/benign",
+        ] {
+            let err = s
+                .call(
+                    "open_file",
+                    json!({ "path": blocked_uri, "analysis": "none" }),
+                )
+                .await
+                .expect_err(blocked_uri);
+            assert_eq!(err.code.0, -32602, "{t:?} {blocked_uri}: {err:?}");
+            assert!(
+                err.message.contains("operation not permitted"),
+                "{t:?} {blocked_uri}: {}",
+                err.message
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn allowed_root_containment_and_concurrent_open() {
+    let base =
+        std::env::temp_dir().join(format!("rizin-mcp-root-conc-test-{}", std::process::id()));
+    let allowed = base.join("allowed");
+    let outside = base.join("outside");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&allowed).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let sample = allowed.join("sample.bin");
+    std::fs::write(&sample, b"BENIGN_ALLOWED_SAMPLE\0").unwrap();
+    let outside_file = outside.join("outside_benign.bin");
+    std::fs::write(&outside_file, b"BENIGN_OUTSIDE_FILE\0").unwrap();
+
+    for t in transports() {
+        // `--allowed-root` confines open_file, file://, compare_file, flirt_*, save_project.
+        let confined = Session::start(t, |c| {
+            c.allow_raw = false;
+            c.allow_write = true;
+            c.allowed_roots = vec![allowed.clone()];
+        })
+        .await;
+        confined
+            .ok(
+                "open_file",
+                json!({ "path": sample.to_string_lossy(), "analysis": "none" }),
+            )
+            .await;
+
+        // Saving a project inside --allowed-root (with spaces in name) succeeds;
+        // saving or creating FLIRT outside --allowed-root is rejected.
+        let inside_proj = allowed.join("my project.rzdb");
+        let saved = confined
+            .ok(
+                "save_project",
+                json!({ "path": inside_proj.to_string_lossy() }),
+            )
+            .await;
+        assert!(saved["bytes"].as_u64().unwrap() > 0, "{t:?}: {saved}");
+        assert!(inside_proj.exists(), "{t:?}");
+
+        // Non-`.rzdb` project paths are rejected even inside --allowed-root.
+        for bad_proj in [
+            allowed.join("not_a_project.txt"),
+            allowed.join(".rzdb"),
+            allowed.join("dir.rzdb/"),
+        ] {
+            let err = confined
+                .call(
+                    "save_project",
+                    json!({ "path": bad_proj.to_string_lossy() }),
+                )
+                .await
+                .expect_err("non-.rzdb save_project");
+            assert_eq!(err.code.0, -32602, "{t:?} {bad_proj:?}: {err:?}");
+            assert!(
+                err.message.contains(".rzdb"),
+                "{t:?} {bad_proj:?}: {}",
+                err.message
+            );
+        }
+
+        for (tool, args) in [
+            (
+                "open_file",
+                json!({ "path": outside_file.to_string_lossy(), "analysis": "none" }),
+            ),
+            (
+                "open_file",
+                json!({ "path": format!("file://{}", outside_file.display()), "analysis": "none" }),
+            ),
+            (
+                "compare_file",
+                json!({ "path": outside_file.to_string_lossy(), "at": "0x0" }),
+            ),
+            (
+                "flirt_dump",
+                json!({ "path": outside_file.to_string_lossy() }),
+            ),
+            (
+                "flirt_apply",
+                json!({ "path": outside.join("*.pat").to_string_lossy() }),
+            ),
+            (
+                "flirt_create",
+                json!({ "path": outside.join("out.pat").to_string_lossy() }),
+            ),
+            (
+                "save_project",
+                json!({ "path": outside.join("out.rzdb").to_string_lossy() }),
+            ),
+        ] {
+            let err = confined.call(tool, args).await.expect_err(tool);
+            assert_eq!(err.code.0, -32602, "{t:?} {tool}: {err:?}");
+            assert!(
+                err.message.contains("operation not permitted"),
+                "{t:?} {tool}: {}",
+                err.message
+            );
+        }
+
+        // Concurrent open_file calls serialize cleanly on both Api and Pipe.
+        let (r1, r2, r3) = tokio::join!(
+            confined.ok(
+                "open_file",
+                json!({ "path": "malloc://16", "analysis": "none" })
+            ),
+            confined.ok(
+                "open_file",
+                json!({ "path": "malloc://32", "analysis": "none" })
+            ),
+            confined.ok(
+                "open_file",
+                json!({ "path": "malloc://64", "analysis": "none" })
+            ),
+        );
+        for r in [r1, r2, r3] {
+            assert!(
+                r["file"].as_str().unwrap().starts_with("malloc://"),
+                "{t:?}: {r}"
+            );
+        }
+        let info = confined.ok("session_info", json!({})).await;
+        assert_eq!(info["session"]["open"], true, "{t:?}: {info}");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
 }

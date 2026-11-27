@@ -349,9 +349,10 @@ rizin-mcp [FILE] [OPTIONS]
   --no-raw                    Disable the raw `command` / `command_json` tools
   --command-timeout <SECS>    Per-command timeout (default: 120)
   --startup-timeout <SECS>    Startup/analysis timeout (default: 60)
-  --max-output-bytes <BYTES>  Maximum size of one tool result (default: 131072)
+  --max-output-bytes <BYTES>  Maximum size of one tool result or resource (default: 131072)
   --default-limit <N>         Items per listing page without a `limit` (default: 100)
   --sigdb <DIR>               Extra FLIRT signature database (e.g. a clone of rizinorg/sigdb)
+  --allowed-root <DIR>        Restrict filesystem paths to inside DIR (repeatable)
 ```
 
 Logging goes to **stderr** (stdout is the protocol channel). Control verbosity
@@ -389,9 +390,18 @@ tools with `--no-raw`, the write and annotation tools (including
 `debug_*` tools without `--allow-debug`.
 
 Addresses and flag names passed to tools are validated against a strict
-character set, and every command is checked for the NUL byte (and, for the pipe
-backend, the newline) that would corrupt command framing, to avoid command
-injection through arguments.
+character set, filesystem path arguments are double-quoted so Rizin shell
+metacharacters (including `$(...)`) cannot break out of commands, and every
+command is checked for the NUL byte (and, for the pipe backend, the newline)
+that would corrupt command framing.
+
+URI schemes passed to `open_file` are gated by capability: debugger and
+process/FD/SHM inspection URIs (`dbg://`, `self://`, `procpid://`, `ptrace://`,
+`gdb://`, etc.) require `--allow-debug`, and network/unknown URIs (`http://`,
+`tcp://`, etc.) are blocked under `--no-raw` or `--allowed-root`. Pass
+`--allowed-root <DIR>` (repeatable) to confine filesystem paths across
+`open_file` (including `file://` and archive URIs), `compare_file`, `flirt_*`,
+and `save_project`. `save_project` also requires a `.rzdb` file extension.
 
 Run the server with the least privilege necessary, and prefer analyzing untrusted
 samples in a sandbox or container.
