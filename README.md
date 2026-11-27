@@ -367,6 +367,21 @@ rizin-mcp [FILE] [OPTIONS]
   --sigdb <DIR>               Extra FLIRT signature database (e.g. a clone of rizinorg/sigdb)
   --allowed-root <DIR>        Restrict filesystem paths to inside DIR (repeatable)
   --max-sessions <N>          Maximum concurrent live sessions (pipe backend, default: 8)
+  --mcp-transport <MODE>      stdio (default) | http (Streamable HTTP with SSE streaming)
+  --host <ADDR>               Bind address for http transport (default: 127.0.0.1)
+  --port <PORT>               TCP port for http transport (default: 8080)
+  --endpoint <PATH>           Endpoint path for http transport (default: /mcp)
+  --auth-token <TOKEN>        Bearer token for http transport (or RIZIN_MCP_AUTH_TOKEN; required off-loopback)
+  --allow-host <HOST>         Allowed Host header value for http transport (repeatable)
+  --allow-origin <ORIGIN>     Allowed Origin header value for http transport (repeatable)
+  --sse-keep-alive <SECS>     SSE keep-alive ping interval in seconds (0 disables, default: 15)
+```
+
+For remote/container deployments, combine `--mcp-transport http` with
+`--transport pipe` (supporting concurrent isolated sessions) and `--auth-token`:
+
+```sh
+RIZIN_MCP_AUTH_TOKEN=secret rizin-mcp --mcp-transport http --transport pipe --host 0.0.0.0 --port 8080 --no-raw
 ```
 
 Logging goes to **stderr** (stdout is the protocol channel). Control verbosity

@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 RizinOrg <info@rizin.re>
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! `rizin-mcp` binary: a Model Context Protocol server (over stdio) exposing
-//! the Rizin reverse-engineering framework.
+//! `rizin-mcp` binary: a Model Context Protocol server (over stdio or
+//! Streamable HTTP) exposing the Rizin reverse-engineering framework.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -80,6 +81,50 @@ struct Cli {
     /// in-process api backend always allows at most one live core).
     #[arg(long, default_value_t = 8)]
     max_sessions: usize,
+
+    /// MCP client transport: `stdio` (default) or `http` (Streamable HTTP with
+    /// SSE streaming; requires the `http` Cargo feature).
+    #[arg(long, value_enum, default_value_t = McpTransportArg::Stdio)]
+    mcp_transport: McpTransportArg,
+
+    /// Bind IP address for `--mcp-transport http` (default 127.0.0.1).
+    /// Non-loopback binds require `--auth-token` / `RIZIN_MCP_AUTH_TOKEN`.
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+
+    /// TCP port for `--mcp-transport http` (default 8080).
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+
+    /// HTTP endpoint path for `--mcp-transport http` (default `/mcp`).
+    #[arg(long, default_value = "/mcp")]
+    endpoint: String,
+
+    /// Bearer authentication token for `--mcp-transport http` (falls back to
+    /// env `RIZIN_MCP_AUTH_TOKEN`). Required when binding non-loopback addresses.
+    #[arg(long)]
+    auth_token: Option<String>,
+
+    /// Allowed `Host` header value for `--mcp-transport http` (repeatable).
+    #[arg(long = "allow-host", value_name = "HOST")]
+    allowed_hosts: Vec<String>,
+
+    /// Allowed browser `Origin` header value for `--mcp-transport http`
+    /// (repeatable; when omitted, requests with an `Origin` header are rejected).
+    #[arg(long = "allow-origin", value_name = "ORIGIN")]
+    allowed_origins: Vec<String>,
+
+    /// SSE keep-alive interval in seconds for `--mcp-transport http` (`0`
+    /// disables keep-alive pings).
+    #[arg(long, default_value_t = 15)]
+    sse_keep_alive: u64,
+}
+
+/// Clap-facing selector for MCP client transport.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum McpTransportArg {
+    Stdio,
+    Http,
 }
 
 /// Clap-facing mirror of [`AnalysisLevel`].
@@ -179,8 +224,59 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    tracing::info!("starting rizin-mcp on stdio in {0:?} mode", transport_mode);
-    let service = server.serve(stdio()).await?;
-    service.waiting().await?;
+    match cli.mcp_transport {
+        McpTransportArg::Stdio => {
+            tracing::info!("starting rizin-mcp on stdio in {0:?} mode", transport_mode);
+            let service = server.serve(stdio()).await?;
+            service.waiting().await?;
+        }
+        McpTransportArg::Http => {
+            #[cfg(feature = "http")]
+            {
+                let host: IpAddr = if cli.host.eq_ignore_ascii_case("localhost") {
+                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                } else {
+                    cli.host.parse().map_err(|e| {
+                        anyhow::anyhow!(
+                            "invalid --host '{}': {e} (expected IP address or 'localhost')",
+                            cli.host
+                        )
+                    })?
+                };
+                let auth_token = cli
+                    .auth_token
+                    .clone()
+                    .or_else(|| std::env::var("RIZIN_MCP_AUTH_TOKEN").ok());
+                let http_cfg = rizin_mcp::http::HttpConfig {
+                    host,
+                    port: cli.port,
+                    endpoint: cli.endpoint.clone(),
+                    auth_token,
+                    allowed_hosts: cli.allowed_hosts.clone(),
+                    allowed_origins: cli.allowed_origins.clone(),
+                    sse_keep_alive: (cli.sse_keep_alive > 0)
+                        .then(|| Duration::from_secs(cli.sse_keep_alive)),
+                };
+                rizin_mcp::http::serve_http(server, http_cfg).await?;
+            }
+            #[cfg(not(feature = "http"))]
+            {
+                let _ = (
+                    &cli.host,
+                    cli.port,
+                    &cli.endpoint,
+                    &cli.auth_token,
+                    &cli.allowed_hosts,
+                    &cli.allowed_origins,
+                    cli.sse_keep_alive,
+                    transport_mode,
+                );
+                let _ = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+                anyhow::bail!(
+                    "this build has no Streamable HTTP transport (compiled without the `http` feature); rebuild with `--features http`"
+                );
+            }
+        }
+    }
     Ok(())
 }

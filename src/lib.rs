@@ -43,6 +43,8 @@ pub mod config;
 pub mod error;
 #[cfg(feature = "api")]
 pub mod ffi;
+#[cfg(feature = "http")]
+pub mod http;
 pub mod output;
 pub mod params;
 pub mod pipe;

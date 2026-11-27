@@ -21,12 +21,14 @@ path = "src/lib.rs"
 
 [dependencies]
 anyhow = "1.0.103"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"], optional = true }
 base64 = "0.22.1"
 clap = { version = "4.6.1", features = ["derive"] }
 rmcp = { version = "3.8.0", features = ["server", "transport-io"] }
 schemars = "1.2.1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
+sha2 = { version = "0.11", optional = true }
 thiserror = "2.0.18"
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "io-std", "sync", "process", "time"] }
 tokio-util = "0.7"
@@ -47,8 +49,16 @@ rmcp = { version = "3.8.0", features = ["client", "server", "transport-io"] }
 [features]
 # The `api` backend links Rizin's C libraries (librz_core et al.) and runs
 # commands in-process for speed. It requires the Rizin development libraries to
-# be discoverable via pkg-config at build time. Disable it
-# (`--no-default-features`) to build a pipe-only server that needs no Rizin
-# libraries to compile (only a `rizin` binary at runtime).
-default = ["api"]
+# be discoverable via pkg-config at build time. Disable defaults
+# (`--no-default-features`) to build a minimal pipe+stdio server that needs no
+# Rizin libraries or HTTP dependencies to compile.
+default = ["api", "http"]
 api = []
+# Streamable HTTP (with SSE streaming) server transport and Bearer auth.
+http = [
+    "rmcp/transport-streamable-http-server",
+    "dep:axum",
+    "dep:sha2",
+    "tokio/net",
+    "tokio/signal",
+]
