@@ -79,10 +79,19 @@ produces the full listing, which the server then slices.
 
 **Session**
 - `open_file` — open a binary/file or Rizin URI (`malloc://`, `hex://`, …) and run
-  analysis; `-` opens a session with no file
+  analysis; `-` opens a session with no file; pass `project` to load/bind a
+  `.rzdb` project, `new_session: true` for concurrent sessions (`pipe` backend),
+  or `reuse: true` to attach a refcounted lease; returns `session_id` and
+  `lease_id`
 - `open_data` — open a file sent as base64 (or hex) data, e.g. a sample attached
   in the chat; it lives in a private temporary file deleted with the session
-- `close_file`, `session_info`, `analyze` (none/basic/full/experimental), `seek`
+- `list_sessions` — list all open sessions, bound projects, and lease counts
+- `close_file` — close a session or release a single `lease_id` (optionally
+  with `save: true` to persist its bound `.rzdb` project, or `force: true`)
+- `session_info`, `analyze` (none/basic/full/experimental), `seek`
+- Every session-scoped tool accepts an optional `session_id` parameter (and
+  resource URIs accept `?session_id=<id>`); omitting it targets the active
+  session.
 - `command`, `command_json` — raw Rizin passthrough (see *Security* below)
 
 **Binary information**
@@ -353,6 +362,7 @@ rizin-mcp [FILE] [OPTIONS]
   --default-limit <N>         Items per listing page without a `limit` (default: 100)
   --sigdb <DIR>               Extra FLIRT signature database (e.g. a clone of rizinorg/sigdb)
   --allowed-root <DIR>        Restrict filesystem paths to inside DIR (repeatable)
+  --max-sessions <N>          Maximum concurrent live sessions (pipe backend, default: 8)
 ```
 
 Logging goes to **stderr** (stdout is the protocol channel). Control verbosity
@@ -401,7 +411,8 @@ process/FD/SHM inspection URIs (`dbg://`, `self://`, `procpid://`, `ptrace://`,
 `tcp://`, etc.) are blocked under `--no-raw` or `--allowed-root`. Pass
 `--allowed-root <DIR>` (repeatable) to confine filesystem paths across
 `open_file` (including `file://` and archive URIs), `compare_file`, `flirt_*`,
-and `save_project`. `save_project` also requires a `.rzdb` file extension.
+and `save_project`. Project paths (`save_project` and `open_file` `project`)
+also require a `.rzdb` file extension.
 
 Run the server with the least privilege necessary, and prefer analyzing untrusted
 samples in a sandbox or container.

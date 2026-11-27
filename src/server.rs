@@ -18,11 +18,11 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use rmcp::{prompt, prompt_handler, prompt_router, tool, tool_handler, tool_router};
 use serde_json::{Value, json};
 
-use crate::config::ServerConfig;
+use crate::config::{ServerConfig, Transport};
 use crate::error::{IntoMcp, RizinError};
 use crate::output::{Page, paginate, truncate_text};
 use crate::params::*;
-use crate::session::{AnalysisLevel, SessionManager};
+use crate::session::{AnalysisLevel, OpenOptions, SessionManager};
 use crate::status::CmdStatus;
 use crate::util::{
     at_suffix, clamp_count, gadget_matches_exactly, parse_hex_bytes, parse_instructions,
@@ -111,12 +111,46 @@ pub const DEBUG_TOOLS: &[&str] = &[
     "debug_status",
 ];
 
-/// A Model Context Protocol server backed by a Rizin session.
+/// A Model Context Protocol server backed by a Rizin session pool.
 #[derive(Clone)]
 pub struct RizinServer {
     manager: Arc<SessionManager>,
     /// The tools this configuration offers.
     tool_router: Arc<ToolRouter<Self>>,
+    /// Pre-annotated tool catalog returned by `tools/list` (session-scoped
+    /// tools include an optional `session_id` parameter in their JSON schema).
+    listed_tools: Arc<Vec<Tool>>,
+}
+
+/// Tools that manage sessions globally or declare `session_id` explicitly in
+/// their typed parameter struct.
+const EXPLICIT_SESSION_TOOLS: &[&str] = &[
+    "open_file",
+    "open_data",
+    "list_sessions",
+    "close_file",
+    "session_info",
+    "save_project",
+];
+
+/// Attach an optional `session_id` property to a session-scoped tool's JSON
+/// schema so clients discover multi-session targeting via `tools/list`.
+fn annotate_session_schema(mut tool: Tool) -> Tool {
+    if EXPLICIT_SESSION_TOOLS.contains(&tool.name.as_ref()) {
+        return tool;
+    }
+    let mut schema = (*tool.input_schema).clone();
+    let props = schema.entry("properties").or_insert_with(|| json!({}));
+    if let Some(obj) = props.as_object_mut() {
+        obj.entry("session_id".to_string()).or_insert_with(|| {
+            json!({
+                "type": ["string", "null"],
+                "description": "Optional session ID returned by open_file/list_sessions. Defaults to the active session."
+            })
+        });
+    }
+    tool.input_schema = Arc::new(schema);
+    tool
 }
 
 impl RizinServer {
@@ -138,9 +172,15 @@ impl RizinServer {
                 }
             }
         }
+        let listed_tools: Vec<Tool> = router
+            .list_all()
+            .into_iter()
+            .map(annotate_session_schema)
+            .collect();
         Self {
             manager: Arc::new(SessionManager::new(config)),
             tool_router: Arc::new(router),
+            listed_tools: Arc::new(listed_tools),
         }
     }
 
@@ -625,11 +665,13 @@ impl RizinServer {
 impl RizinServer {
     // --- Session lifecycle ------------------------------------------------
 
-    /// Open a binary/file (or Rizin URI) and run initial analysis. Replaces any
-    /// currently open file.
+    /// Open a binary/file (or Rizin URI / `.rzdb` project) and run initial
+    /// analysis.
     #[tool(
         description = "Open a binary file (or Rizin URI like malloc://512) and run \
-        initial analysis. Returns binary info. Replaces any currently open file.",
+        initial analysis. Returns session_id, lease_id, and binary info. Pass `project` \
+        to load/bind a `.rzdb` project, `new_session: true` to open alongside existing \
+        sessions (pipe backend), or `reuse: true` to acquire a shared refcounted lease.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -641,9 +683,30 @@ impl RizinServer {
         &self,
         Parameters(p): Parameters<OpenFileParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let analysis = p.analysis.unwrap_or_default();
-        let write = p.write.unwrap_or(false);
-        let info = self.manager.open(&p.path, analysis, write).await.mcp()?;
+        let existing_project = p
+            .project
+            .as_deref()
+            .is_some_and(|proj| std::path::Path::new(proj).is_file());
+        let analysis = p.analysis.unwrap_or(if existing_project {
+            AnalysisLevel::None
+        } else {
+            AnalysisLevel::Basic
+        });
+        let info = self
+            .manager
+            .open_with_options(
+                &p.path,
+                OpenOptions {
+                    analysis,
+                    write: p.write.unwrap_or(false),
+                    project: p.project,
+                    new_session: p.new_session.unwrap_or(false),
+                    reuse: p.reuse.unwrap_or(false),
+                    client_id: p.client_id,
+                },
+            )
+            .await
+            .mcp()?;
         Ok(self.json_result(serde_json::to_value(info).unwrap_or(Value::Null)))
     }
 
@@ -688,20 +751,48 @@ impl RizinServer {
         let name = p.name.as_deref().unwrap_or("sample.bin");
         let info = self
             .manager
-            .open_bytes(
+            .open_bytes_with_options(
                 &bytes,
                 name,
-                p.analysis.unwrap_or_default(),
-                p.write.unwrap_or(false),
+                OpenOptions {
+                    analysis: p.analysis.unwrap_or_default(),
+                    write: p.write.unwrap_or(false),
+                    new_session: p.new_session.unwrap_or(false),
+                    client_id: p.client_id,
+                    ..Default::default()
+                },
             )
             .await
             .mcp()?;
         Ok(self.json_result(serde_json::to_value(info).unwrap_or(Value::Null)))
     }
 
-    /// Close the current session.
+    /// List all open sessions and their active leases.
     #[tool(
-        description = "Close the currently open file and tear down the Rizin session.",
+        description = "List all open Rizin sessions with their session_id, file/project path, \
+        lease_count, caller labels, and whether each session is active and alive.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_sessions(&self) -> Result<CallToolResult, ErrorData> {
+        let items = self.manager.list_sessions().await;
+        let active = self.manager.active_session_id().await;
+        let max_sessions = match self.manager.config().transport {
+            Transport::Api => 1,
+            Transport::Pipe => self.manager.config().max_sessions.max(1),
+        };
+        Ok(self.json_result(json!({
+            "items": items,
+            "total": items.len(),
+            "active_session_id": active,
+            "max_sessions": max_sessions,
+        })))
+    }
+
+    /// Release a lease or close a session.
+    #[tool(
+        description = "Close an open file/session or release a single refcounted lease_id. \
+        When other leases remain, keeps the session warm unless force=true. Pass save=true \
+        (requires --allow-write and a bound project) to save the .rzdb project first.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -709,23 +800,43 @@ impl RizinServer {
             open_world_hint = false
         )
     )]
-    async fn close_file(&self) -> Result<CallToolResult, ErrorData> {
-        let closed = self.manager.close().await;
-        Ok(self.text_result(if closed {
-            "Closed the open file."
-        } else {
-            "No file was open."
-        }))
+    async fn close_file(
+        &self,
+        Parameters(p): Parameters<CloseFileParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let info = self
+            .manager
+            .close_session(
+                p.session_id.as_deref(),
+                p.lease_id.as_deref(),
+                p.save.unwrap_or(false),
+                p.force.unwrap_or(false),
+            )
+            .await
+            .mcp()?;
+        Ok(self.json_result(serde_json::to_value(info).unwrap_or(Value::Null)))
     }
 
-    /// Report current session state and binary info.
+    /// Report session state and binary info.
     #[tool(
-        description = "Report whether a file is open, its path/mode, and binary info (ij).",
+        description = "Report whether a file is open, its session_id, path/project/mode, \
+        lease count, and binary info (ij).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn session_info(&self) -> Result<CallToolResult, ErrorData> {
-        let state = self.manager.state().await;
-        let info = self.manager.cmdj("ij").await.unwrap_or(Value::Null);
+    async fn session_info(
+        &self,
+        Parameters(p): Parameters<SessionInfoParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let state = self
+            .manager
+            .state_for(p.session_id.as_deref())
+            .await
+            .mcp()?;
+        let info = self
+            .manager
+            .cmdj_in(p.session_id.as_deref(), "ij")
+            .await
+            .unwrap_or(Value::Null);
         Ok(self.json_result(json!({ "session": state, "info": info })))
     }
 
@@ -1764,15 +1875,40 @@ impl RizinServer {
             )
             .to_error_data());
         }
-        let path = self.check_file_arg(&p.path)?;
-        validate_project_extension(&p.path).mcp()?;
-        let out = self.manager.exec(&format!("Ps {path}")).await.mcp()?;
+        let target_path = match p.path {
+            Some(path) if !path.trim().is_empty() => path,
+            _ => self
+                .manager
+                .project_path_for(p.session_id.as_deref())
+                .await
+                .mcp()?
+                .ok_or_else(|| {
+                    RizinError::InvalidArgument {
+                        arg: "path".into(),
+                        reason: "no path provided and no project is bound to this session".into(),
+                    }
+                    .to_error_data()
+                })?,
+        };
+        let path = self.check_file_arg(&target_path)?;
+        validate_project_extension(&target_path).mcp()?;
+        let out = self
+            .manager
+            .exec_in(p.session_id.as_deref(), &format!("Ps {path}"))
+            .await
+            .mcp()?;
         crate::backend::check(&format!("Ps {path}"), out).mcp()?;
-        let bytes = std::fs::metadata(&p.path).map(|m| m.len()).map_err(|e| {
-            RizinError::Io(format!("the project was not written to {}: {e}", p.path))
-                .to_error_data()
-        })?;
-        Ok(self.json_result(json!({ "path": p.path, "bytes": bytes })))
+        let bytes = std::fs::metadata(&target_path)
+            .map(|m| m.len())
+            .map_err(|e| {
+                RizinError::Io(format!("the project was not written to {target_path}: {e}"))
+                    .to_error_data()
+            })?;
+        self.manager
+            .set_project_path(p.session_id.as_deref(), target_path.clone())
+            .await
+            .mcp()?;
+        Ok(self.json_result(json!({ "path": target_path, "bytes": bytes })))
     }
 
     // --- Writing (guarded) ------------------------------------------------
@@ -2768,6 +2904,72 @@ impl ServerHandler for RizinServer {
             .with_instructions(INSTRUCTIONS)
     }
 
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
+        Ok(ListToolsResult {
+            result_type: Some(ResultType::COMPLETE),
+            tools: (*self.listed_tools).clone(),
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(CacheScope::Public),
+        })
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.listed_tools
+            .iter()
+            .find(|t| t.name.as_ref() == name)
+            .cloned()
+    }
+
+    async fn call_tool(
+        &self,
+        mut request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let keep_in_args = EXPLICIT_SESSION_TOOLS.contains(&request.name.as_ref());
+        let session_id = if let Some(args) = request.arguments.as_mut() {
+            match args.get("session_id") {
+                None | Some(Value::Null) => {
+                    if !keep_in_args {
+                        args.remove("session_id");
+                    }
+                    None
+                }
+                Some(Value::String(s)) => {
+                    let parsed = (!s.trim().is_empty()).then(|| s.trim().to_string());
+                    if !keep_in_args {
+                        args.remove("session_id");
+                    }
+                    parsed
+                }
+                Some(_) => {
+                    return Err(RizinError::InvalidArgument {
+                        arg: "session_id".into(),
+                        reason: "must be a string".into(),
+                    }
+                    .to_error_data());
+                }
+            }
+        } else {
+            None
+        };
+
+        self.manager
+            .scope_session(session_id, async move {
+                let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+                self.tool_router.call(tcc).await
+            })
+            .await
+    }
+
     async fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -2798,20 +3000,38 @@ impl ServerHandler for RizinServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let uri = request.uri.as_str();
-        let value = if let Some((_, _, cmd)) = RESOURCES.iter().find(|(u, _, _)| *u == uri) {
-            self.manager.cmdj(cmd).await.mcp()?
-        } else if let Some(loc) = uri.strip_prefix("rizin://disasm/") {
-            let loc = validate_location(loc).mcp()?;
-            self.manager.cmdj(&format!("pdfj @ {loc}")).await.mcp()?
-        } else {
-            return Err(ErrorData::resource_not_found(
-                "unknown resource uri",
-                Some(json!({ "uri": uri })),
-            ));
-        };
-        let body = self.format_resource(uri, value)?;
+        let (base_uri, session_id) = split_resource_uri(uri);
+        let value = self
+            .manager
+            .scope_session(session_id, async {
+                if let Some((_, _, cmd)) = RESOURCES.iter().find(|(u, _, _)| *u == base_uri) {
+                    self.manager.cmdj(cmd).await.mcp()
+                } else if let Some(loc) = base_uri.strip_prefix("rizin://disasm/") {
+                    let loc = validate_location(loc).mcp()?;
+                    self.manager.cmdj(&format!("pdfj @ {loc}")).await.mcp()
+                } else {
+                    Err(ErrorData::resource_not_found(
+                        "unknown resource uri",
+                        Some(json!({ "uri": uri })),
+                    ))
+                }
+            })
+            .await?;
+        let body = self.format_resource(base_uri, value)?;
         Ok(ReadResourceResult::new(vec![ResourceContents::text(body, uri)]).into())
     }
+}
+
+/// Split an optional `?session_id=<id>` query parameter from a resource URI.
+fn split_resource_uri(uri: &str) -> (&str, Option<String>) {
+    let Some((base, query)) = uri.split_once('?') else {
+        return (uri, None);
+    };
+    let sid = query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == "session_id" && !v.trim().is_empty()).then(|| v.trim().to_string())
+    });
+    (base, sid)
 }
 
 // ---------------------------------------------------------------------------
@@ -2885,6 +3105,7 @@ mod tests {
         for expected in [
             "open_file",
             "close_file",
+            "list_sessions",
             "session_info",
             "analyze",
             "seek",
@@ -3202,6 +3423,42 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&small).unwrap(),
             json!({"arch": "x86"})
+        );
+    }
+
+    #[test]
+    fn listed_tools_advertise_optional_session_id() {
+        let server = RizinServer::default();
+        let read_bytes = server.get_tool("read_bytes").expect("read_bytes tool");
+        assert!(
+            read_bytes.input_schema["properties"]
+                .get("session_id")
+                .is_some(),
+            "session-scoped tools should advertise session_id"
+        );
+        let list_sessions = server
+            .get_tool("list_sessions")
+            .expect("list_sessions tool");
+        assert!(
+            list_sessions
+                .input_schema
+                .get("properties")
+                .and_then(|p| p.get("session_id"))
+                .is_none(),
+            "list_sessions should not inject session_id"
+        );
+    }
+
+    #[test]
+    fn split_resource_uri_parses_session_id() {
+        assert_eq!(split_resource_uri("rizin://info"), ("rizin://info", None));
+        assert_eq!(
+            split_resource_uri("rizin://strings?session_id=s2"),
+            ("rizin://strings", Some("s2".into()))
+        );
+        assert_eq!(
+            split_resource_uri("rizin://disasm/main?foo=1&session_id=s7"),
+            ("rizin://disasm/main", Some("s7".into()))
         );
     }
 }
