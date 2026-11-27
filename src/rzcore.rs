@@ -37,6 +37,7 @@ use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::RizinError;
 use crate::ffi;
@@ -114,8 +115,26 @@ impl RizinCore {
     /// contains an interior NUL, or it exceeds the configured timeout. A command
     /// Rizin reports as failed is not an error here.
     pub async fn exec(&self, cmd: &str) -> Result<CmdOutput, RizinError> {
+        self.exec_cancellable(cmd, None).await
+    }
+
+    /// Run a single command, honoring cancellation via `cancel`.
+    ///
+    /// An already-cancelled token returns [`RizinError::Cancelled`] before
+    /// touching the core; cancelling an in-flight C call marks the core dead
+    /// (same limitation as timeout: in-process C calls cannot be `SIGINT`'d).
+    pub async fn exec_cancellable(
+        &self,
+        cmd: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<CmdOutput, RizinError> {
         if cmd.as_bytes().contains(&0) {
             return Err(RizinError::IllegalCommand {
+                cmd: cmd.to_string(),
+            });
+        }
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(RizinError::Cancelled {
                 cmd: cmd.to_string(),
             });
         }
@@ -130,20 +149,38 @@ impl RizinCore {
         })
         .map_err(|_| RizinError::WorkerGone)?;
 
-        match tokio::time::timeout(self.cmd_timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => {
-                self.alive.store(false, Ordering::SeqCst);
-                Err(RizinError::WorkerGone)
+        let cancel_fut = async {
+            match cancel {
+                Some(ct) => ct.cancelled().await,
+                None => std::future::pending::<()>().await,
             }
-            Err(_elapsed) => {
-                // The C call cannot be interrupted; refuse further work so the
-                // server stays responsive instead of queueing behind it.
+        };
+
+        tokio::select! {
+            biased;
+            () = cancel_fut => {
                 self.alive.store(false, Ordering::SeqCst);
-                Err(RizinError::CommandTimeout {
+                Err(RizinError::Cancelled {
                     cmd: cmd.to_string(),
-                    secs: self.cmd_timeout.as_secs(),
                 })
+            }
+            res = tokio::time::timeout(self.cmd_timeout, rx) => {
+                match res {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(_)) => {
+                        self.alive.store(false, Ordering::SeqCst);
+                        Err(RizinError::WorkerGone)
+                    }
+                    Err(_elapsed) => {
+                        // The C call cannot be interrupted; refuse further work so the
+                        // server stays responsive instead of queueing behind it.
+                        self.alive.store(false, Ordering::SeqCst);
+                        Err(RizinError::CommandTimeout {
+                            cmd: cmd.to_string(),
+                            secs: self.cmd_timeout.as_secs(),
+                        })
+                    }
+                }
             }
         }
     }

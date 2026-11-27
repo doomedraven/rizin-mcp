@@ -32,7 +32,7 @@ const COMMANDS: &[&str] = &[
 ];
 
 /// Commands that appeared in Rizin 0.10 and are used only when present.
-const SINCE_0_10: &[&str] = &["_s", "Flj"];
+const SINCE_0_10: &[&str] = &["_s", "Flj", "?+j"];
 
 /// Commands of optional plugins, which may be missing.
 const PLUGIN_COMMANDS: &[&str] = &["pdg", "pdd", "sil"];

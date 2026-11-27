@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
 
 use crate::backend::{Backend, check, parse_json};
 use crate::config::{ServerConfig, Transport};
@@ -20,7 +21,7 @@ use crate::error::RizinError;
 use crate::pipe::RizinPipe;
 #[cfg(feature = "api")]
 use crate::rzcore::RizinCore;
-use crate::status::CmdOutput;
+use crate::status::{CmdOutput, CmdStatus};
 
 /// The `open_file` path that opens a session without a file.
 pub const EMPTY_SESSION: &str = "-";
@@ -31,6 +32,8 @@ pub const MAX_DATA_BYTES: usize = 64 << 20;
 tokio::task_local! {
     /// Optional session ID bound for the current MCP tool or resource call.
     static SCOPED_SESSION: Option<String>;
+    /// Optional cancellation token bound for the current MCP request.
+    static SCOPED_CANCEL: Option<CancellationToken>;
 }
 
 /// How much automatic analysis to run when opening a file.
@@ -202,6 +205,8 @@ struct Slot {
     journal: Vec<String>,
     /// Active lease IDs mapped to their caller label (`"default"` if omitted).
     leases: BTreeMap<String, String>,
+    /// Cached flattened `?+j` command reference entries for this session.
+    command_tree: Option<Arc<Vec<Value>>>,
 }
 
 impl Slot {
@@ -210,6 +215,7 @@ impl Slot {
         self.session = None;
         self.ended = Some(reason);
         self.leases.clear();
+        self.command_tree = None;
     }
 }
 
@@ -381,11 +387,31 @@ impl SessionManager {
     where
         F: Future<Output = T>,
     {
-        SCOPED_SESSION.scope(session_id, fut).await
+        self.scope_request(session_id, None, fut).await
+    }
+
+    /// Run `fut` with both `session_id` and a request `cancel` token scoped for
+    /// all Rizin commands executed inside `fut`.
+    pub async fn scope_request<F, T>(
+        &self,
+        session_id: Option<String>,
+        cancel: Option<CancellationToken>,
+        fut: F,
+    ) -> T
+    where
+        F: Future<Output = T>,
+    {
+        SCOPED_SESSION
+            .scope(session_id, SCOPED_CANCEL.scope(cancel, fut))
+            .await
     }
 
     fn current_scoped_session() -> Option<String> {
         SCOPED_SESSION.try_with(Clone::clone).ok().flatten()
+    }
+
+    fn current_scoped_cancel() -> Option<CancellationToken> {
+        SCOPED_CANCEL.try_with(Clone::clone).ok().flatten()
     }
 
     fn alloc_session_id(&self) -> String {
@@ -818,6 +844,7 @@ impl SessionManager {
                 journal_file: Some(path.to_string()),
                 journal: Vec::new(),
                 leases,
+                command_tree: None,
             }),
         });
 
@@ -1228,6 +1255,60 @@ impl SessionManager {
         }
     }
 
+    /// Return the cached flattened `?+j` command tree for `session_id` (or the
+    /// scoped/active session), fetching it from Rizin on first access.
+    ///
+    /// # Errors
+    /// Returns [`RizinError::NotPermitted`] on Rizin versions prior to 0.10
+    /// that lack `?+j`, or any session/transport error.
+    pub async fn command_tree_in(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Arc<Vec<Value>>, RizinError> {
+        let Some(managed) = self.resolve_entry(session_id).await? else {
+            return Err(RizinError::NoFileOpen);
+        };
+        let mut slot = managed.inner.lock().await;
+        if let Some(tree) = slot.command_tree.as_ref() {
+            return Ok(tree.clone());
+        }
+        let Some(session) = slot.session.as_ref() else {
+            return Err(RizinError::NoFileOpen);
+        };
+        if !session.backend.is_alive() {
+            return Err(RizinError::SessionClosed);
+        }
+        let cancel = Self::current_scoped_cancel();
+        let out = session
+            .backend
+            .exec_cancellable("?+j", cancel.as_ref())
+            .await?;
+        let checked = match check("?+j", out) {
+            Ok(out) => out,
+            Err(RizinError::CommandFailed {
+                status: CmdStatus::NonExistingCmd | CmdStatus::Failed,
+                ..
+            }) => {
+                return Err(RizinError::NotPermitted(
+                    "live command reference (`?+j`) requires Rizin 0.10 or newer".into(),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let parsed = match parse_json("?+j", &checked) {
+            Ok(v) => v,
+            Err(RizinError::EmptyJson { .. }) => {
+                return Err(RizinError::NotPermitted(
+                    "live command reference (`?+j`) requires Rizin 0.10 or newer".into(),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let flat = Arc::new(crate::util::flatten_command_tree(&parsed));
+        slot.command_tree = Some(flat.clone());
+        Ok(flat)
+    }
+
     /// Run a command against `session_id` (or the scoped/active session) and
     /// return its output, status, and diagnostics.
     ///
@@ -1240,6 +1321,23 @@ impl SessionManager {
         &self,
         session_id: Option<&str>,
         cmd: &str,
+    ) -> Result<CmdOutput, RizinError> {
+        let cancel = Self::current_scoped_cancel();
+        self.exec_in_cancellable(session_id, cmd, cancel.as_ref())
+            .await
+    }
+
+    /// Run a command against `session_id` (or the scoped/active session),
+    /// honoring cooperative cancellation via `cancel`.
+    ///
+    /// # Errors
+    /// As [`Self::exec_in`], plus [`RizinError::Cancelled`] when `cancel`
+    /// fires.
+    pub async fn exec_in_cancellable(
+        &self,
+        session_id: Option<&str>,
+        cmd: &str,
+        cancel: Option<&CancellationToken>,
     ) -> Result<CmdOutput, RizinError> {
         let Some(managed) = self.resolve_entry(session_id).await? else {
             return Err(RizinError::NoFileOpen);
@@ -1258,7 +1356,7 @@ impl SessionManager {
                 .await;
             return Err(RizinError::SessionClosed);
         }
-        let result = session.backend.exec(cmd).await;
+        let result = session.backend.exec_cancellable(cmd, cancel).await;
         if !session.backend.is_alive() {
             let reason = match &result {
                 Err(e) => e.to_string(),

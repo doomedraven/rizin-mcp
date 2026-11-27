@@ -341,3 +341,78 @@ async fn end_to_end_quoting_is_verbatim() {
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn end_to_end_sigint_cancellation_preserves_pipe_session() {
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    let mgr = SessionManager::new(config(Transport::Pipe));
+    if mgr
+        .open("malloc://64", AnalysisLevel::None, false)
+        .await
+        .is_err()
+    {
+        eprintln!("skipping Pipe cancellation test (rizin binary unavailable)");
+        return;
+    }
+
+    // 1. Pre-cancelled token aborts before touching Rizin and leaves session alive.
+    let pre = CancellationToken::new();
+    pre.cancel();
+    let err = mgr
+        .exec_in_cancellable(None, "p8 4", Some(&pre))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RizinError::Cancelled { .. }), "{err:?}");
+    assert_eq!(mgr.cmd("p8 4").await.unwrap().trim(), "00000000");
+
+    // 2. Cooperative SIGINT during a slow search aborts the command while
+    // keeping the Rizin 0.10 session alive and framing synchronized.
+    let has_status = mgr
+        .exec("_s?")
+        .await
+        .is_ok_and(|o| o.status == CmdStatus::Ok);
+    if has_status {
+        let ct = CancellationToken::new();
+        let cancel_trigger = ct.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_trigger.cancel();
+        });
+        let err = mgr
+            .exec_in_cancellable(
+                None,
+                "/x 1122334455667788 @e:search.to=0x10000000",
+                Some(&ct),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RizinError::Cancelled { .. }), "{err:?}");
+        // Session survived SIGINT with aligned framing.
+        assert!(mgr.state().await.open, "session should survive SIGINT");
+        assert_eq!(mgr.cmd("echo alive").await.unwrap().trim(), "alive");
+        assert_eq!(mgr.cmd("p8 4").await.unwrap().trim(), "00000000");
+    }
+
+    // 3. Uninterruptible `!sleep` escalates from SIGINT to SIGKILL after grace.
+    let ct_sleep = CancellationToken::new();
+    let trigger = ct_sleep.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        trigger.cancel();
+    });
+    let started = std::time::Instant::now();
+    let err = mgr
+        .exec_in_cancellable(None, "!sleep 30", Some(&ct_sleep))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RizinError::Cancelled { .. }), "{err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "cancellation took {:?}",
+        started.elapsed()
+    );
+    assert!(!mgr.state().await.open, "escalated session should close");
+}

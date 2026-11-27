@@ -1680,3 +1680,51 @@ async fn multi_session_leases_and_project_reopen() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn reference_tool_searches_live_command_tree() {
+    for t in transports() {
+        let s = Session::start(t, |_| {}).await;
+        s.ok("open_file", json!({ "path": "-", "analysis": "none" }))
+            .await;
+
+        // Check whether this Rizin supports `?+j` (0.10+).
+        match s
+            .call("reference", json!({ "query": "pdf", "limit": 10 }))
+            .await
+        {
+            Ok(r) => {
+                let sc = r.structured_content.expect("structured");
+                let items = sc["items"].as_array().expect("items");
+                assert!(!items.is_empty(), "{t:?}: {sc}");
+                assert_eq!(items[0]["cmd"], "pdf", "{t:?}: {items:?}");
+
+                // Second call hits the per-session cache cleanly.
+                let flirt = s
+                    .items("reference", json!({ "query": "flirt", "limit": 20 }))
+                    .await;
+                assert!(
+                    flirt
+                        .iter()
+                        .any(|e| { e["cmd"].as_str().is_some_and(|c| c.starts_with('F')) }),
+                    "{t:?}: {flirt:?}"
+                );
+
+                // Empty query is rejected.
+                let err = s
+                    .call("reference", json!({ "query": "   " }))
+                    .await
+                    .expect_err("empty query");
+                assert_eq!(err.code.0, -32602, "{t:?}: {err:?}");
+            }
+            Err(err) => {
+                // Rizin < 0.10 lacks `?+j` and reports a clear capability hint.
+                assert!(
+                    err.message.contains("0.10"),
+                    "{t:?}: unexpected error: {}",
+                    err.message
+                );
+            }
+        }
+    }
+}

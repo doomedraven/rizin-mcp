@@ -26,8 +26,9 @@ use crate::session::{AnalysisLevel, OpenOptions, SessionManager};
 use crate::status::CmdStatus;
 use crate::util::{
     at_suffix, clamp_count, gadget_matches_exactly, parse_hex_bytes, parse_instructions,
-    parse_rop_query, quote_arg, to_hex, validate_algo, validate_contained_path, validate_flag_name,
-    validate_location, validate_number, validate_project_extension,
+    parse_rop_query, quote_arg, search_command_tree, to_hex, validate_algo,
+    validate_contained_path, validate_flag_name, validate_location, validate_number,
+    validate_project_extension,
 };
 
 /// Resources exposed by the server: `(uri, display name, rizin JSON command)`.
@@ -838,6 +839,21 @@ impl RizinServer {
             .await
             .unwrap_or(Value::Null);
         Ok(self.json_result(json!({ "session": state, "info": info })))
+    }
+
+    /// Search Rizin's live command reference (`?+j`).
+    #[tool(
+        description = "Search Rizin's live command reference tree (`?+j`, Rizin 0.10+) by \
+        command prefix or keyword (e.g. `pdf`, `flirt`, `xref`). Cached per session.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn reference(
+        &self,
+        Parameters(p): Parameters<ReferenceParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let tree = self.manager.command_tree_in(None).await.mcp()?;
+        let hits = search_command_tree(&tree, &p.query).mcp()?;
+        Ok(self.listing(Value::Array(hits), &p.page))
     }
 
     /// Run analysis at a chosen depth.
@@ -2962,8 +2978,9 @@ impl ServerHandler for RizinServer {
             None
         };
 
+        let cancel = Some(context.ct.clone());
         self.manager
-            .scope_session(session_id, async move {
+            .scope_request(session_id, cancel, async move {
                 let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
                 self.tool_router.call(tcc).await
             })
@@ -2997,13 +3014,14 @@ impl ServerHandler for RizinServer {
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let uri = request.uri.as_str();
         let (base_uri, session_id) = split_resource_uri(uri);
+        let cancel = Some(context.ct.clone());
         let value = self
             .manager
-            .scope_session(session_id, async {
+            .scope_request(session_id, cancel, async {
                 if let Some((_, _, cmd)) = RESOURCES.iter().find(|(u, _, _)| *u == base_uri) {
                     self.manager.cmdj(cmd).await.mcp()
                 } else if let Some(loc) = base_uri.strip_prefix("rizin://disasm/") {
@@ -3107,6 +3125,7 @@ mod tests {
             "close_file",
             "list_sessions",
             "session_info",
+            "reference",
             "analyze",
             "seek",
             "command",
