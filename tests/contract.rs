@@ -16,7 +16,7 @@ use serde_json::Value;
 /// Every Rizin command the tools, resources and backends run, by name.
 const COMMANDS: &[&str] = &[
     // session, status and settings
-    "aa", "aaa", "aaaa", "e", "s", // binary information
+    "aa", "aaa", "aaaa", "e", "s", "olj", // binary information
     "ij", "iej", "iSj", "iSSj", "irj", "iij", "iEj", "isj", "ilj", "icj", "izj", "izzj", "iHj",
     "ihj", "iCj", "iVj", "iRj", // flags
     "flj", "fslj", "fss+", "fss-", "f+", "f-", "fd", // functions and references
@@ -24,7 +24,7 @@ const COMMANDS: &[&str] = &[
     // printing
     "pdj", "pdfj", "pdr", "pxj", "p8", "pa", "aoj", "ph", "phlj", "plf", "Lcj", "aij",
     // comments, projects, writing
-    "CC", "CC-", "CC.", "Ps", "wx", // searching and diffing
+    "CC", "CC-", "CC.", "Po", "Ps", "wx", // searching and diffing
     "/xj", "/v1j", "/v2j", "/v4j", "/v8j", "/Rj", "/mj", "/cmj", "cxj", "cfj",
     // FLIRT and RzIL
     "Fl", "Fa", "Fs", "Fd", "Fc", "aezi", "aezsej", // debugger
@@ -136,9 +136,25 @@ fn commands_in_server_source() -> Vec<String> {
     let src = include_str!("../src/server.rs");
     let src = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
     let mut found = Vec::new();
-    for call in [".cmd(", ".cmdj(", ".exec(", "cmd_strict(", "cmdj_optional("] {
+    for call in [
+        ".cmd(",
+        ".cmd_in(",
+        ".cmdj(",
+        ".cmdj_in(",
+        ".exec(",
+        ".exec_in(",
+        "cmd_strict(",
+        "cmdj_optional(",
+    ] {
         for (pos, _) in src.match_indices(call) {
-            let rest = src[pos + call.len()..].trim_start();
+            let mut rest = src[pos + call.len()..].trim_start();
+            // `*_in(session_id, cmd)` takes the session argument first.
+            if call.ends_with("_in(") {
+                let Some((_, after_comma)) = rest.split_once(',') else {
+                    continue;
+                };
+                rest = after_comma.trim_start();
+            }
             let rest = rest.strip_prefix("&format!(").unwrap_or(rest).trim_start();
             let Some(lit) = rest.strip_prefix('"') else {
                 continue;

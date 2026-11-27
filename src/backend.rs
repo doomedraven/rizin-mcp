@@ -77,6 +77,27 @@ pub fn check(cmd: &str, out: CmdOutput) -> Result<CmdOutput, RizinError> {
     Ok(out)
 }
 
+/// Like [`check`], but also treats any `ERROR` diagnostic logged by Rizin as a
+/// failure (used for state-changing and project commands where Rizin before
+/// 0.10 or `pipe` returns [`crate::status::CmdStatus::Unknown`]).
+pub fn check_strict(cmd: &str, out: CmdOutput) -> Result<CmdOutput, RizinError> {
+    let out = check(cmd, out)?;
+    let errors: Vec<&str> = out
+        .messages
+        .iter()
+        .map(String::as_str)
+        .filter(|m| m.starts_with("ERROR"))
+        .collect();
+    if !errors.is_empty() {
+        return Err(RizinError::CommandFailed {
+            cmd: cmd.to_string(),
+            status: crate::status::CmdStatus::Error,
+            detail: errors.join("\n"),
+        });
+    }
+    Ok(out)
+}
+
 /// Parse the output of a successful JSON command.
 pub fn parse_json(cmd: &str, out: &CmdOutput) -> Result<Value, RizinError> {
     if out.output.trim().is_empty() {
@@ -130,6 +151,27 @@ mod tests {
         assert!(check("p8 1", out("00\n", CmdStatus::Unknown, &[])).is_ok());
         let e = parse_json("ij", &out("", CmdStatus::Unknown, &["ERROR: oops"])).unwrap_err();
         assert!(matches!(e, RizinError::EmptyJson { ref detail, .. } if detail == "ERROR: oops"));
+    }
+
+    #[test]
+    fn check_strict_rejects_logged_errors_even_with_unknown_status() {
+        assert!(check_strict("Ps \"a.rzdb\"", out("", CmdStatus::Unknown, &[])).is_ok());
+        let err = check_strict(
+            "Ps \"/nope/a.rzdb\"",
+            out(
+                "",
+                CmdStatus::Unknown,
+                &["WARNING: heads up", "ERROR: Failed to save project"],
+            ),
+        )
+        .unwrap_err();
+        match err {
+            RizinError::CommandFailed { status, detail, .. } => {
+                assert_eq!(status, CmdStatus::Error);
+                assert!(detail.contains("Failed to save project"), "{detail}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]
