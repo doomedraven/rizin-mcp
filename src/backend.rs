@@ -8,6 +8,7 @@
 //! shared here so both backends behave identically.
 
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::RizinError;
 use crate::pipe::RizinPipe;
@@ -27,10 +28,19 @@ impl Backend {
     /// Run a command and return its output, status, and diagnostics. A
     /// command Rizin reports as failed is not an error here.
     pub async fn exec(&self, cmd: &str) -> Result<CmdOutput, RizinError> {
+        self.exec_cancellable(cmd, None).await
+    }
+
+    /// Run a command, honoring cooperative cancellation via `cancel`.
+    pub async fn exec_cancellable(
+        &self,
+        cmd: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<CmdOutput, RizinError> {
         match self {
             #[cfg(feature = "api")]
-            Backend::Api(c) => c.exec(cmd).await,
-            Backend::Pipe(p) => p.exec(cmd).await,
+            Backend::Api(c) => c.exec_cancellable(cmd, cancel).await,
+            Backend::Pipe(p) => p.exec_cancellable(cmd, cancel).await,
         }
     }
 

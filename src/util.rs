@@ -455,6 +455,102 @@ pub fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// Flatten the JSON command tree emitted by Rizin 0.10's `?+j` into a compact
+/// list of command entries. Handles both `{"version": 1, "root": {...}}` and
+/// bare node/array shapes.
+pub fn flatten_command_tree(tree: &serde_json::Value) -> Vec<serde_json::Value> {
+    fn visit(node: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+        if let Some(arr) = node.as_array() {
+            for item in arr {
+                visit(item, out);
+            }
+            return;
+        }
+        let Some(obj) = node.as_object() else {
+            return;
+        };
+        if let Some(cmd) = obj.get("cmd").and_then(serde_json::Value::as_str)
+            && !cmd.is_empty()
+        {
+            let mut entry = serde_json::Map::new();
+            entry.insert("cmd".into(), serde_json::json!(cmd));
+            for key in ["type", "summary", "args_str", "description"] {
+                if let Some(val) = obj.get(key).and_then(serde_json::Value::as_str)
+                    && !val.is_empty()
+                {
+                    entry.insert(key.into(), serde_json::json!(val));
+                }
+            }
+            if let Some(modes) = obj.get("modes").and_then(serde_json::Value::as_array)
+                && !modes.is_empty()
+            {
+                entry.insert("modes".into(), serde_json::Value::Array(modes.clone()));
+            }
+            if let Some(exec) = obj.get("executable").and_then(serde_json::Value::as_bool) {
+                entry.insert("executable".into(), serde_json::json!(exec));
+            }
+            out.push(serde_json::Value::Object(entry));
+        }
+        if let Some(children) = obj.get("children").and_then(serde_json::Value::as_array) {
+            for child in children {
+                visit(child, out);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let root = tree.get("root").unwrap_or(tree);
+    visit(root, &mut out);
+    out
+}
+
+/// Search flattened `?+j` command entries by case-insensitive prefix/substring,
+/// ranking exact `cmd` matches first, then `cmd` prefixes, `cmd` substrings,
+/// and summary/description/args matches.
+///
+/// # Errors
+/// Returns [`RizinError::InvalidArgument`] if `query` is empty or whitespace.
+pub fn search_command_tree(
+    entries: &[serde_json::Value],
+    query: &str,
+) -> Result<Vec<serde_json::Value>, RizinError> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Err(RizinError::InvalidArgument {
+            arg: query.to_string(),
+            reason: "query must not be empty".into(),
+        });
+    }
+    let mut scored: Vec<(u8, usize, &str, &serde_json::Value)> = Vec::new();
+    for entry in entries {
+        let cmd = entry
+            .get("cmd")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let cmd_lower = cmd.to_ascii_lowercase();
+        let rank = if cmd_lower == q {
+            Some(0)
+        } else if cmd_lower.starts_with(&q) {
+            Some(1)
+        } else if cmd_lower.contains(&q) {
+            Some(2)
+        } else {
+            let text_hit = ["summary", "args_str", "description"].iter().any(|k| {
+                entry
+                    .get(*k)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+            });
+            text_hit.then_some(3)
+        };
+        if let Some(r) = rank {
+            scored.push((r, cmd.len(), cmd, entry));
+        }
+    }
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)));
+    Ok(scored.into_iter().map(|(_, _, _, v)| v.clone()).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,5 +881,61 @@ mod tests {
                 "expected rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn command_tree_flatten_and_search_ranks_matches() {
+        let tree = serde_json::json!({
+            "version": 1,
+            "root": {
+                "cmd": "",
+                "type": "group",
+                "children": [
+                    {
+                        "cmd": "p",
+                        "type": "group",
+                        "summary": "Print commands",
+                        "children": [
+                            {
+                                "cmd": "pdf",
+                                "type": "argv",
+                                "summary": "Print disassembly of function",
+                                "args_str": "",
+                                "modes": ["standard", "json"],
+                                "executable": true,
+                                "children": []
+                            },
+                            {
+                                "cmd": "pd",
+                                "type": "argv",
+                                "summary": "Print N disassembled instructions",
+                                "args_str": "[<len>]",
+                                "executable": true,
+                                "children": []
+                            }
+                        ]
+                    },
+                    {
+                        "cmd": "Fs",
+                        "type": "argv",
+                        "summary": "Apply FLIRT signature file",
+                        "executable": true,
+                        "children": []
+                    }
+                ]
+            }
+        });
+        let flat = flatten_command_tree(&tree);
+        assert_eq!(flat.len(), 4);
+
+        let pdf = search_command_tree(&flat, "pd").unwrap();
+        assert_eq!(pdf[0]["cmd"], "pd");
+        assert_eq!(pdf[1]["cmd"], "pdf");
+
+        let flirt = search_command_tree(&flat, "flirt").unwrap();
+        assert_eq!(flirt.len(), 1);
+        assert_eq!(flirt[0]["cmd"], "Fs");
+
+        assert!(search_command_tree(&flat, "   ").is_err());
     }
 }

@@ -89,9 +89,13 @@ produces the full listing, which the server then slices.
 - `close_file` — close a session or release a single `lease_id` (optionally
   with `save: true` to persist its bound `.rzdb` project, or `force: true`)
 - `session_info`, `analyze` (none/basic/full/experimental), `seek`
+- `reference` — search Rizin's live command reference tree (`?+j`, Rizin 0.10+,
+  cached per session)
 - Every session-scoped tool accepts an optional `session_id` parameter (and
   resource URIs accept `?session_id=<id>`); omitting it targets the active
-  session.
+  session. On the `pipe` backend, MCP request cancellation sends `SIGINT` first
+  so Rizin 0.10 can abort a slow command without tearing down the session
+  (escalating to `SIGKILL` after a short grace window if unresponsive).
 - `command`, `command_json` — raw Rizin passthrough (see *Security* below)
 
 **Binary information**

@@ -504,6 +504,17 @@ pub struct DecompileParams {
     pub decompiler: Option<String>,
 }
 
+/// Parameters for `reference`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReferenceParams {
+    /// Command prefix or keyword to search in Rizin's live command tree
+    /// (e.g. `pdf`, `flirt`, `xref`, `ax`).
+    pub query: String,
+    /// Paging.
+    #[serde(flatten)]
+    pub page: PageParams,
+}
+
 /// Parameters for FLIRT tools that take a signature file path.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FlirtFileParams {

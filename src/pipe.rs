@@ -35,9 +35,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::RizinError;
 use crate::status::{CmdOutput, CmdStatus, clean_messages};
+
+/// Grace period after sending `SIGINT` to a running `rizin` subprocess before
+/// escalating to `SIGKILL`.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 
 /// The byte Rizin uses to terminate each command's output in `-q0` mode.
 const NUL: u8 = 0;
@@ -164,6 +169,27 @@ impl RizinPipe {
         self.alive.load(Ordering::SeqCst)
     }
 
+    /// Send `SIGINT` to the Rizin subprocess on Unix to cooperatively abort an
+    /// in-flight command without tearing down the session.
+    fn interrupt(&self) -> bool {
+        #[cfg(unix)]
+        {
+            if let Ok(c) = self.child.lock() {
+                let pid = c.id() as libc::pid_t;
+                if pid > 0 {
+                    // SAFETY: `pid` belongs to our live child process (not yet
+                    // waited on until `Drop`).
+                    return unsafe { libc::kill(pid, libc::SIGINT) == 0 };
+                }
+            }
+            false
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     /// Kill the Rizin process and mark the session dead. Idempotent.
     fn kill(&self) {
         self.alive.store(false, Ordering::SeqCst);
@@ -180,11 +206,34 @@ impl RizinPipe {
     /// case the Rizin process is killed and the session invalidated). A
     /// command Rizin reports as failed is not an error here.
     pub async fn exec(&self, cmd: &str) -> Result<CmdOutput, RizinError> {
+        self.exec_cancellable(cmd, None).await
+    }
+
+    /// Run a single Rizin command, honoring cooperative cancellation via
+    /// `cancel`.
+    ///
+    /// On Unix, cancellation sends `SIGINT` to `rizin` and waits up to
+    /// [`INTERRUPT_GRACE`] for the aborted command's framing to drain cleanly
+    /// so the session stays alive; if the child does not respond in time (for
+    /// example a wedged `!sleep`), it escalates to `SIGKILL`.
+    ///
+    /// # Errors
+    /// As [`Self::exec`], plus [`RizinError::Cancelled`] when `cancel` fires.
+    pub async fn exec_cancellable(
+        &self,
+        cmd: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<CmdOutput, RizinError> {
         validate_command(cmd)?;
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(RizinError::Cancelled {
+                cmd: cmd.to_string(),
+            });
+        }
         if !self.is_alive() {
             return Err(RizinError::SessionClosed);
         }
-        let (reply, rx) = oneshot::channel();
+        let (reply, mut rx) = oneshot::channel();
         self.tx
             .send(Job {
                 cmd: cmd.to_string(),
@@ -192,26 +241,56 @@ impl RizinPipe {
             })
             .map_err(|_| RizinError::WorkerGone)?;
 
-        match tokio::time::timeout(self.cmd_timeout, rx).await {
-            Ok(Ok(Ok(out))) => Ok(out),
-            // The worker stops serving after a broken or desynchronised pipe.
-            Ok(Ok(Err(e))) => {
-                self.kill();
-                Err(e)
+        let cancel_fut = async {
+            match cancel {
+                Some(ct) => ct.cancelled().await,
+                None => std::future::pending::<()>().await,
             }
-            Ok(Err(_)) => {
-                self.kill();
-                Err(RizinError::WorkerGone)
-            }
-            Err(_elapsed) => {
-                // The worker is blocked reading a response that will never come
-                // in time. Killing Rizin unblocks it; mark the session dead so
-                // callers reopen.
-                self.kill();
-                Err(RizinError::CommandTimeout {
+        };
+
+        tokio::select! {
+            biased;
+            () = cancel_fut => {
+                // Prefer graceful SIGINT so Rizin 0.10 aborts the command while
+                // keeping the session and its analysis state intact.
+                let drained = if self.interrupt() {
+                    matches!(
+                        tokio::time::timeout(INTERRUPT_GRACE, &mut rx).await,
+                        Ok(Ok(Ok(_)))
+                    )
+                } else {
+                    false
+                };
+                if !drained {
+                    self.kill();
+                }
+                Err(RizinError::Cancelled {
                     cmd: cmd.to_string(),
-                    secs: self.cmd_timeout.as_secs(),
                 })
+            }
+            res = tokio::time::timeout(self.cmd_timeout, &mut rx) => {
+                match res {
+                    Ok(Ok(Ok(out))) => Ok(out),
+                    // The worker stops serving after a broken or desynchronised pipe.
+                    Ok(Ok(Err(e))) => {
+                        self.kill();
+                        Err(e)
+                    }
+                    Ok(Err(_)) => {
+                        self.kill();
+                        Err(RizinError::WorkerGone)
+                    }
+                    Err(_elapsed) => {
+                        // The worker is blocked reading a response that will never come
+                        // in time. Killing Rizin unblocks it; mark the session dead so
+                        // callers reopen.
+                        self.kill();
+                        Err(RizinError::CommandTimeout {
+                            cmd: cmd.to_string(),
+                            secs: self.cmd_timeout.as_secs(),
+                        })
+                    }
+                }
             }
         }
     }

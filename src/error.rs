@@ -12,6 +12,9 @@ use crate::status::CmdStatus;
 /// reported a failure, as opposed to invalid tool arguments.
 pub const COMMAND_FAILED: ErrorCode = ErrorCode(-32001);
 
+/// JSON-RPC error code for a request cancelled by the client.
+pub const REQUEST_CANCELLED: ErrorCode = ErrorCode(-32800);
+
 /// All errors that can arise while talking to Rizin or validating input.
 #[derive(Debug, thiserror::Error)]
 pub enum RizinError {
@@ -43,6 +46,13 @@ pub enum RizinError {
         cmd: String,
         /// The configured command timeout, in seconds.
         secs: u64,
+    },
+
+    /// A command was cancelled by the client.
+    #[error("rizin command cancelled: {cmd}")]
+    Cancelled {
+        /// The cancelled command.
+        cmd: String,
     },
 
     /// The background worker thread driving Rizin is gone.
@@ -177,6 +187,11 @@ impl RizinError {
                 self.to_string(),
                 Some(json!({ "at": at, "detail": detail })),
             ),
+            Cancelled { cmd } => ErrorData::new(
+                REQUEST_CANCELLED,
+                self.to_string(),
+                Some(json!({ "command": cmd })),
+            ),
             NoFileOpen
             | SessionClosed
             | InvalidArgument { .. }
@@ -236,5 +251,15 @@ mod tests {
             e.to_string(),
             "rizin returned no output for a command expecting JSON: ij"
         );
+    }
+
+    #[test]
+    fn cancelled_maps_to_request_cancelled_code() {
+        let e = RizinError::Cancelled {
+            cmd: "/x 9090".into(),
+        };
+        let data = e.to_error_data();
+        assert_eq!(data.code, REQUEST_CANCELLED);
+        assert_eq!(data.data.expect("data")["command"], "/x 9090");
     }
 }
