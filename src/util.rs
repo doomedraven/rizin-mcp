@@ -5,8 +5,12 @@
 //! These functions are deliberately free of I/O so they can be unit- and
 //! property-tested in isolation.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
 use crate::error::RizinError;
 
@@ -551,6 +555,273 @@ pub fn search_command_tree(
     Ok(scored.into_iter().map(|(_, _, _, v)| v.clone()).collect())
 }
 
+/// Parse a `0x`-prefixed hexadecimal or decimal unsigned 64-bit address.
+pub fn parse_address_u64(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u64>().ok()
+    }
+}
+
+/// Extract half-open `[from, to)` mapped address intervals from Rizin's `omlj`.
+pub fn extract_io_map_ranges(omlj: &serde_json::Value) -> Vec<(u64, u64)> {
+    let Some(arr) = omlj.as_array() else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(from) = entry.get("from").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let Some(to) = entry.get("to").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        if to > from {
+            ranges.push((from, to));
+        }
+    }
+    ranges
+}
+
+/// Format a slice of `pdj`/`pdfj` instruction objects as compact multi-line
+/// text (`0x<addr>  <disasm>[ ; <comment>]`) with inline labels and xrefs.
+pub fn format_disasm_ops_text(ops: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    for op in ops {
+        if let Some(flags) = op.get("flags").and_then(serde_json::Value::as_array) {
+            let mut seen: Vec<&str> = Vec::new();
+            for flag in flags.iter().filter_map(serde_json::Value::as_str) {
+                let name = flag.trim();
+                if !name.is_empty() && !seen.contains(&name) {
+                    seen.push(name);
+                    let _ = writeln!(out, "{name}:");
+                }
+            }
+        }
+        if let Some(xrefs) = op.get("xrefs").and_then(serde_json::Value::as_array)
+            && !xrefs.is_empty()
+        {
+            let mut parts = Vec::new();
+            for xref in xrefs.iter().take(6) {
+                let kind = xref
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("REF");
+                if let Some(addr) = xref.get("addr").and_then(serde_json::Value::as_u64) {
+                    parts.push(format!("{kind}@0x{addr:x}"));
+                }
+            }
+            if !parts.is_empty() {
+                if xrefs.len() > 6 {
+                    parts.push(format!("+{} more", xrefs.len() - 6));
+                }
+                let _ = writeln!(out, "; xrefs: {}", parts.join(", "));
+            }
+        }
+
+        let offset = op
+            .get("offset")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let insn = op
+            .get("disasm")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| op.get("opcode").and_then(serde_json::Value::as_str))
+            .unwrap_or("invalid");
+        let comment = op
+            .get("comment")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|b64| BASE64.decode(b64).ok())
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .map(|s| s.replace(['\r', '\n'], " ").trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if let Some(cmt) = comment {
+            let _ = writeln!(out, "0x{offset:x}  {insn} ; {cmt}");
+        } else {
+            let _ = writeln!(out, "0x{offset:x}  {insn}");
+        }
+    }
+    out
+}
+
+/// Render `bytes` starting at `base_addr` as canonical 16-byte hex + ASCII
+/// rows, marking bytes outside `maps` (when `maps` is non-empty) as `??` / `?`.
+/// Returns `(formatted_text, unmapped_byte_count)`.
+pub fn format_hexdump_text(base_addr: u64, bytes: &[u8], maps: &[(u64, u64)]) -> (String, usize) {
+    let is_mapped = |addr: u64| -> bool {
+        maps.is_empty() || maps.iter().any(|&(from, to)| addr >= from && addr < to)
+    };
+    let mut out = String::new();
+    let mut unmapped = 0usize;
+    for (row_idx, chunk) in bytes.chunks(16).enumerate() {
+        let row_addr = base_addr.saturating_add((row_idx * 16) as u64);
+        let _ = write!(out, "0x{row_addr:08x}  ");
+        let mut ascii = String::with_capacity(16);
+        for col in 0..16 {
+            if col == 8 {
+                out.push(' ');
+            }
+            if let Some(&b) = chunk.get(col) {
+                let addr = row_addr.saturating_add(col as u64);
+                if is_mapped(addr) {
+                    let _ = write!(out, "{b:02x} ");
+                    if (0x20..=0x7e).contains(&b) {
+                        ascii.push(b as char);
+                    } else {
+                        ascii.push('.');
+                    }
+                } else {
+                    unmapped += 1;
+                    out.push_str("?? ");
+                    ascii.push('?');
+                }
+            } else {
+                out.push_str("   ");
+            }
+        }
+        let _ = writeln!(out, " |{ascii}|");
+    }
+    (out, unmapped)
+}
+
+/// Resolve 1-based inclusive `[start_line, end_line]` bounds against `total`
+/// lines, returning `(0-based start, 0-based exclusive end)`.
+fn resolve_line_window(
+    total: usize,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let start_1 = start_line.unwrap_or(1).max(1);
+    let end_1 = end_line.unwrap_or(total).min(total);
+    if start_1 > total || end_1 < start_1 {
+        return (0, 0);
+    }
+    (start_1 - 1, end_1)
+}
+
+/// Format annotated `pdgj` code (`{"code": ..., "annotations": [...]}`),
+/// optionally slicing 1-based inclusive `[start_line, end_line]` and prefixing
+/// lines with `[L:<n>][0x<addr>]| ` (preserving absolute line numbers).
+///
+/// Returns `(rendered_text, total_lines, returned_start_line, returned_end_line)`.
+pub fn format_decompile_annotated(
+    code: &str,
+    annotations: &[serde_json::Value],
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    include_prefix: bool,
+) -> (String, usize, usize, usize) {
+    let lines: Vec<&str> = code.lines().collect();
+    let total = lines.len();
+    let (s_idx, e_idx) = resolve_line_window(total, start_line, end_line);
+    if s_idx >= e_idx {
+        return (String::new(), total, 0, 0);
+    }
+
+    let mut line_offsets: BTreeMap<usize, u64> = BTreeMap::new();
+    if include_prefix && !annotations.is_empty() {
+        let mut line_starts: Vec<usize> = vec![0];
+        for (byte_idx, b) in code.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(byte_idx + 1);
+            }
+        }
+        for ann in annotations {
+            if ann.get("type").and_then(serde_json::Value::as_str) != Some("offset") {
+                continue;
+            }
+            let Some(start_byte) = ann
+                .get("start")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                continue;
+            };
+            let Some(addr) = ann.get("offset").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            let idx = line_starts
+                .partition_point(|&ls| ls <= start_byte)
+                .saturating_sub(1);
+            if idx < total {
+                line_offsets
+                    .entry(idx)
+                    .and_modify(|cur| *cur = (*cur).min(addr))
+                    .or_insert(addr);
+            }
+        }
+    }
+
+    let mut out = String::new();
+    for (idx, line) in lines.iter().enumerate().take(e_idx).skip(s_idx) {
+        let line_no = idx + 1;
+        if include_prefix {
+            if let Some(addr) = line_offsets.get(&idx) {
+                let _ = writeln!(out, "[L:{line_no}][0x{addr:x}]| {line}");
+            } else {
+                let _ = writeln!(out, "[L:{line_no}]| {line}");
+            }
+        } else {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    (out, total, s_idx + 1, e_idx)
+}
+
+/// Format plain or `pdgo`-prefixed decompiler text, optionally slicing 1-based
+/// inclusive `[start_line, end_line]` and adding `[L:<n>][0x<addr>]| ` or
+/// `[L:<n>]| ` prefixes while preserving absolute line numbers.
+///
+/// Returns `(rendered_text, total_lines, returned_start_line, returned_end_line)`.
+pub fn format_decompile_lines(
+    text: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    include_prefix: bool,
+) -> (String, usize, usize, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let (s_idx, e_idx) = resolve_line_window(total, start_line, end_line);
+    if s_idx >= e_idx {
+        return (String::new(), total, 0, 0);
+    }
+
+    let mut out = String::new();
+    for (idx, line) in lines.iter().enumerate().take(e_idx).skip(s_idx) {
+        let line_no = idx + 1;
+        if include_prefix {
+            // Recognize `pdgo` columns (`    0x00401000    |code` or `                  |code`).
+            if let Some(pipe_pos) = line.find('|')
+                && pipe_pos <= 32
+            {
+                let lhs = line[..pipe_pos].trim();
+                let rhs = &line[pipe_pos + 1..];
+                if let Some(addr) = parse_address_u64(lhs).filter(|_| lhs.starts_with("0x")) {
+                    let _ = writeln!(out, "[L:{line_no}][0x{addr:x}]| {rhs}");
+                    continue;
+                }
+                if lhs.is_empty() && pipe_pos >= 8 {
+                    let _ = writeln!(out, "[L:{line_no}]| {rhs}");
+                    continue;
+                }
+            }
+            let _ = writeln!(out, "[L:{line_no}]| {line}");
+        } else {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    (out, total, s_idx + 1, e_idx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,6 +892,64 @@ mod tests {
         assert_eq!(clamp_count(Some(0), 10, 100), 1);
         assert_eq!(clamp_count(Some(5000), 10, 100), 100);
         assert_eq!(clamp_count(Some(50), 10, 100), 50);
+    }
+
+    #[test]
+    fn compact_disasm_and_hexdump_formatters() {
+        let ops = vec![
+            serde_json::json!({
+                "offset": 0x401000u64,
+                "disasm": "push rbp",
+                "flags": ["sym.main", "sym.main"],
+                "xrefs": [{"type": "CALL", "addr": 0x400f00u64}],
+                "comment": BASE64.encode("entry"),
+            }),
+            serde_json::json!({
+                "offset": 0x401001u64,
+                "opcode": "ret",
+            }),
+        ];
+        let text = format_disasm_ops_text(&ops);
+        assert!(text.contains("sym.main:\n"), "{text}");
+        assert_eq!(text.matches("sym.main:").count(), 1);
+        assert!(text.contains("; xrefs: CALL@0x400f00\n"), "{text}");
+        assert!(text.contains("0x401000  push rbp ; entry\n"), "{text}");
+        assert!(text.contains("0x401001  ret\n"), "{text}");
+
+        // Hexdump with unmapped hole at [0x1002, 0x1004).
+        let maps = vec![(0x1000u64, 0x1002u64)];
+        let (hd, unmapped) = format_hexdump_text(0x1000, &[0x41, 0x00, 0xff, 0xff], &maps);
+        assert_eq!(unmapped, 2);
+        assert!(hd.contains("0x00001000  41 00 ?? ??"), "{hd}");
+        assert!(hd.contains("|A.??|"), "{hd}");
+    }
+
+    #[test]
+    fn annotated_and_plain_decompile_pagination() {
+        let code = "int main(void) {\n    return 42;\n}\n";
+        let anns = vec![serde_json::json!({
+            "type": "offset",
+            "start": 21u64,
+            "end": 31u64,
+            "offset": 0x401010u64,
+        })];
+        let (rendered, total, s, e) =
+            format_decompile_annotated(code, &anns, Some(2), Some(3), true);
+        assert_eq!((total, s, e), (3, 2, 3));
+        assert!(
+            rendered.contains("[L:2][0x401010]|     return 42;\n"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("[L:3]| }\n"), "{rendered}");
+
+        let pdgo = "    0x00401000    |int main(void) {\n                  |    return 42;\n";
+        let (rendered2, total2, s2, e2) = format_decompile_lines(pdgo, Some(1), Some(2), true);
+        assert_eq!((total2, s2, e2), (2, 1, 2));
+        assert!(
+            rendered2.contains("[L:1][0x401000]| int main(void) {\n"),
+            "{rendered2}"
+        );
+        assert!(rendered2.contains("[L:2]|     return 42;\n"), "{rendered2}");
     }
 
     proptest! {

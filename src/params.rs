@@ -11,6 +11,7 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::config::OutputFormat;
 use crate::session::AnalysisLevel;
 
 /// Parameters for `open_file`.
@@ -135,6 +136,11 @@ pub struct DisasmParams {
     /// Number of instructions to disassemble (default 32).
     #[serde(default)]
     pub count: Option<u64>,
+    /// Output representation: `json` (structured `pdj`) or `text` (compact
+    /// multi-line disassembly with labels/xrefs). Defaults to the server's
+    /// `--default-format` (`json`).
+    #[serde(default)]
+    pub format: Option<OutputFormat>,
 }
 
 /// Parameters for hexdumps.
@@ -146,6 +152,11 @@ pub struct HexdumpParams {
     /// Number of bytes to dump (default 64).
     #[serde(default)]
     pub count: Option<u64>,
+    /// Output representation: `json` (byte array `pxj`) or `text` (canonical
+    /// 16-byte rows with `??`/`?` markers for unmapped holes via `omlj`).
+    /// Defaults to the server's `--default-format` (`json`).
+    #[serde(default)]
+    pub format: Option<OutputFormat>,
 }
 
 /// Parameters for raw byte reads.
@@ -197,6 +208,17 @@ pub struct FunctionPageParams {
     /// (e.g. `main`, `sym.main`, `entry0`). Defaults to the current seek.
     #[serde(default)]
     pub at: Option<String>,
+    /// Optional inclusive start address (hex or flag) for mid-function slicing.
+    #[serde(default)]
+    pub start_addr: Option<String>,
+    /// Optional inclusive end address (hex or flag) for mid-function slicing.
+    #[serde(default)]
+    pub end_addr: Option<String>,
+    /// Output representation: `json` (structured `pdfj`) or `text` (compact
+    /// multi-line disassembly with labels/xrefs). Defaults to the server's
+    /// `--default-format` (`json`).
+    #[serde(default)]
+    pub format: Option<OutputFormat>,
     /// Paging of the function's instructions.
     #[serde(flatten)]
     pub page: PageParams,
@@ -502,6 +524,17 @@ pub struct DecompileParams {
     /// `pseudo` (built-in pseudo-disassembly, always available).
     #[serde(default)]
     pub decompiler: Option<String>,
+    /// Optional 1-based inclusive start line for paginating large functions.
+    #[serde(default)]
+    pub start_line: Option<u64>,
+    /// Optional 1-based inclusive end line for paginating large functions.
+    #[serde(default)]
+    pub end_line: Option<u64>,
+    /// Prefix each returned line with `[L:<n>][0x<addr>]| ` (using rz-ghidra
+    /// `pdgj`/`pdgo` offset annotations when available, or `[L:<n>]| `).
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub include_line_prefix: Option<bool>,
 }
 
 /// Parameters for `reference`.

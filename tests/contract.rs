@@ -22,7 +22,7 @@ const COMMANDS: &[&str] = &[
     "flj", "fslj", "fss+", "fss-", "f+", "f-", "fd", // functions and references
     "aflj", "afij", "afvlj", "af", "afn", "afvn", "afs", "afsj", "afsbj", "axtj", "axfj", "agf",
     // printing
-    "pdj", "pdfj", "pdr", "pxj", "p8", "pa", "aoj", "ph", "phlj", "plf", "Lcj", "aij",
+    "pdj", "pdfj", "pdr", "pxj", "p8", "pa", "aoj", "ph", "phlj", "plf", "Lcj", "aij", "omlj",
     // comments, projects, writing
     "CC", "CC-", "CC.", "Po", "Ps", "wx", // searching and diffing
     "/xj", "/v1j", "/v2j", "/v4j", "/v8j", "/Rj", "/mj", "/cmj", "cxj", "cfj",
@@ -35,7 +35,7 @@ const COMMANDS: &[&str] = &[
 const SINCE_0_10: &[&str] = &["_s", "Flj", "?+j"];
 
 /// Commands of optional plugins, which may be missing.
-const PLUGIN_COMMANDS: &[&str] = &["pdg", "pdd", "sil"];
+const PLUGIN_COMMANDS: &[&str] = &["pdg", "pdgj", "pdgo", "pdd", "sil"];
 
 /// Held while an in-process session is open: Rizin before 0.10 keeps its
 /// console in globals, so two in-process cores must never overlap.
