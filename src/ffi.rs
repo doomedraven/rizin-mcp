@@ -150,14 +150,11 @@ impl Core {
         }
     }
 
-    /// Apply settings that keep command output clean and machine-readable
-    /// (no colour, non-interactive, no HTML).
+    /// Apply settings that keep command output clean, compact, and
+    /// machine-readable (no colour, non-interactive, no HTML, no ASCII-art
+    /// graph arrows or hex opbytes, relocations applied).
     pub fn configure(&self) {
-        for setting in [
-            "e scr.color=0",
-            "e scr.interactive=false",
-            "e scr.html=false",
-        ] {
+        for setting in crate::config::AGENT_CONFIG_COMMANDS {
             let _ = self.cmd0(setting);
         }
     }

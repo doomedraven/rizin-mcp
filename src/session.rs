@@ -782,8 +782,11 @@ impl SessionManager {
             }
         }
 
-        // 3. Spawn backend, configure sigdb, load optional `.rzdb`, run analysis.
+        // 3. Spawn backend, apply canonical agentic config + optional --rizinrc,
+        // configure sigdb, load optional `.rzdb`, re-apply config after `Po`,
+        // then run analysis.
         let backend = self.spawn_backend(path, opts.write).await?;
+        self.apply_agent_config(&backend).await?;
         if let Some(dir) = &self.config.sigdb_path {
             let cmd = format!("e flirt.sigdb.path={}", crate::util::quote_arg(dir)?);
             check(&cmd, backend.exec(&cmd).await?)?;
@@ -795,6 +798,10 @@ impl SessionManager {
             let qproj = crate::util::quote_arg(proj)?;
             let cmd = format!("Po {qproj}");
             check(&cmd, backend.exec(&cmd).await?)?;
+            // Loading a `.rzdb` project can overwrite `scr.*`/`asm.*`/`hex.*`
+            // eval vars with whatever was saved; re-apply our agentic defaults
+            // and optional `--rizinrc` so output stays clean and deterministic.
+            self.apply_agent_config(&backend).await?;
             // If --allowed-root is active, verify the project did not reopen a
             // binary outside the allowed roots.
             if !self.config.allowed_roots.is_empty()
@@ -873,6 +880,24 @@ impl SessionManager {
         })
     }
 
+    /// Apply [`crate::config::AGENT_CONFIG_COMMANDS`] and any configured
+    /// `--rizinrc` file to `backend`.
+    ///
+    /// Runs all built-in config commands in a single `;`-chained round-trip and
+    /// tolerates individual missing-key errors on older Rizin releases, while
+    /// propagating transport failures and `--rizinrc` errors.
+    async fn apply_agent_config(&self, backend: &Backend) -> Result<(), RizinError> {
+        let batch = crate::config::AGENT_CONFIG_COMMANDS.join("; ");
+        let _ = backend.exec(&batch).await?;
+        if let Some(rc_path) = &self.config.rizinrc {
+            let rc_str = rc_path.to_string_lossy();
+            let q = crate::util::quote_arg(&rc_str)?;
+            let cmd = format!(". {q}");
+            check(&cmd, backend.exec(&cmd).await?)?;
+        }
+        Ok(())
+    }
+
     /// Construct the configured backend for `path`.
     async fn spawn_backend(&self, path: &str, write: bool) -> Result<Backend, RizinError> {
         let target = (path != EMPTY_SESSION).then_some(path);
@@ -894,7 +919,9 @@ impl SessionManager {
                     .into(),
             )),
             Transport::Pipe => {
-                let mut extra: Vec<String> = Vec::new();
+                // Apply `bin.relocs=true` before binary load to match the
+                // in-process API backend (`Core::configure` before load).
+                let mut extra: Vec<String> = vec!["-e".to_string(), "bin.relocs=true".to_string()];
                 if write {
                     extra.push("-w".to_string());
                 }

@@ -71,8 +71,11 @@ pub struct RizinPipe {
 }
 
 impl RizinPipe {
-    /// Spawn `rizin -q0 [extra_args...] <target>` and wait for it to become
+    /// Spawn `rizin -N -q0 [extra_args...] <target>` and wait for it to become
     /// ready.
+    ///
+    /// `-N` skips host `~/.rizinrc` files so interactive themes, banners, or
+    /// custom eval settings cannot corrupt MCP output.
     ///
     /// `target` may be a filesystem path or any Rizin URI (e.g. `malloc://512`),
     /// or `None` for an empty session. (`rizin -` would read a file from stdin,
@@ -90,6 +93,7 @@ impl RizinPipe {
         cmd_timeout: Duration,
     ) -> Result<Self, RizinError> {
         let mut child = Command::new(binary)
+            .arg("-N")
             .arg("-q0")
             .args(extra_args)
             .args(target)

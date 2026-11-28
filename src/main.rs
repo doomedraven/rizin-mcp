@@ -10,7 +10,7 @@ use std::time::Duration;
 use clap::{Parser, ValueEnum};
 use rmcp::{ServiceExt, transport::stdio};
 
-use rizin_mcp::config::{ServerConfig, Transport};
+use rizin_mcp::config::{OutputFormat, ServerConfig, Transport};
 use rizin_mcp::server::RizinServer;
 use rizin_mcp::session::AnalysisLevel;
 
@@ -82,6 +82,17 @@ struct Cli {
     #[arg(long, default_value_t = 8)]
     max_sessions: usize,
 
+    /// Optional Rizin startup script (`rizinrc`) sourced after agentic defaults.
+    /// By default the pipe backend runs with `-N` so host `~/.rizinrc` cannot
+    /// inject colors or formatting that break MCP output.
+    #[arg(long, value_name = "FILE")]
+    rizinrc: Option<PathBuf>,
+
+    /// Default output format for `disassemble`, `disassemble_function`, and
+    /// `hexdump`: `json` (default) or `text` (compact agentic formatting).
+    #[arg(long, value_enum, default_value_t = OutputFormatArg::Json)]
+    default_format: OutputFormatArg,
+
     /// MCP client transport: `stdio` (default) or `http` (Streamable HTTP with
     /// SSE streaming; requires the `http` Cargo feature).
     #[arg(long, value_enum, default_value_t = McpTransportArg::Stdio)]
@@ -147,6 +158,22 @@ impl From<AnalysisArg> for AnalysisLevel {
     }
 }
 
+/// Clap-facing mirror of [`OutputFormat`].
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OutputFormatArg {
+    Json,
+    Text,
+}
+
+impl From<OutputFormatArg> for OutputFormat {
+    fn from(f: OutputFormatArg) -> Self {
+        match f {
+            OutputFormatArg::Json => OutputFormat::Json,
+            OutputFormatArg::Text => OutputFormat::Text,
+        }
+    }
+}
+
 /// Clap-facing mirror of [`Transport`].
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum TransportArg {
@@ -192,6 +219,18 @@ async fn main() -> anyhow::Result<()> {
         allowed_roots.push(canon);
     }
 
+    let rizinrc = match &cli.rizinrc {
+        Some(path) => {
+            let canon = std::fs::canonicalize(path)
+                .map_err(|e| anyhow::anyhow!("invalid --rizinrc {}: {e}", path.display()))?;
+            if !canon.is_file() {
+                anyhow::bail!("--rizinrc {} is not a regular file", path.display());
+            }
+            Some(canon)
+        }
+        None => None,
+    };
+
     let config = ServerConfig {
         transport: cli.transport.map(Into::into).unwrap_or_default(),
         rizin_binary: cli.rizin.clone(),
@@ -205,6 +244,8 @@ async fn main() -> anyhow::Result<()> {
         sigdb_path: cli.sigdb.clone(),
         allowed_roots,
         max_sessions: cli.max_sessions.max(1),
+        rizinrc,
+        default_format: cli.default_format.into(),
         ..Default::default()
     };
 

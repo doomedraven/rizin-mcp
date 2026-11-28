@@ -18,17 +18,18 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use rmcp::{prompt, prompt_handler, prompt_router, tool, tool_handler, tool_router};
 use serde_json::{Value, json};
 
-use crate::config::{ServerConfig, Transport};
+use crate::config::{OutputFormat, ServerConfig, Transport};
 use crate::error::{IntoMcp, RizinError};
 use crate::output::{Page, paginate, truncate_text};
 use crate::params::*;
 use crate::session::{AnalysisLevel, OpenOptions, SessionManager};
 use crate::status::CmdStatus;
 use crate::util::{
-    at_suffix, clamp_count, gadget_matches_exactly, parse_hex_bytes, parse_instructions,
-    parse_rop_query, quote_arg, search_command_tree, to_hex, validate_algo,
-    validate_contained_path, validate_flag_name, validate_location, validate_number,
-    validate_project_extension,
+    at_suffix, clamp_count, extract_io_map_ranges, format_decompile_annotated,
+    format_decompile_lines, format_disasm_ops_text, format_hexdump_text, gadget_matches_exactly,
+    parse_address_u64, parse_hex_bytes, parse_instructions, parse_rop_query, quote_arg,
+    search_command_tree, to_hex, validate_algo, validate_contained_path, validate_flag_name,
+    validate_location, validate_number, validate_project_extension,
 };
 
 /// Resources exposed by the server: `(uri, display name, rizin JSON command)`.
@@ -63,7 +64,10 @@ RzIL with `il_function`/`emulate_il`, and diff bytes with `compare_bytes`/`compa
 Listings are paged: they return `items` with `total` and, when more remain, \
 `truncated: true` and `next_offset` to pass as `offset` (use `limit` to change the \
 page size). `decompile` uses rz-ghidra or jsdec when installed (see `decompilers`), else built-in \
-pseudo-disassembly. Name library functions with the `flirt_*` tools (FLIRT signatures) \
+pseudo-disassembly, and supports `start_line`/`end_line` pagination and `include_line_prefix`. \
+`disassemble`, `disassemble_function`, and `hexdump` support `format=\"text\"` for compact \
+token-efficient output (or `--default-format text` server-wide). Name library functions with \
+the `flirt_*` tools (FLIRT signatures) \
 and, when the rz-silhouette plugin is configured, with `silhouette`. \
 With --allow-write, record findings with `rename_function`, `rename_variable`, \
 `set_comment`, `set_flag`, and `set_function_signature`. \
@@ -1410,7 +1414,8 @@ impl RizinServer {
     /// Disassemble N instructions (`pdj`).
     #[tool(
         description = "Disassemble a number of instructions at a location (default 32) as \
-        structured JSON (pdj).",
+        structured JSON (`format=\"json\"`, default) or compact multi-line text \
+        (`format=\"text\"`, with inline labels and xrefs).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn disassemble(
@@ -1437,14 +1442,24 @@ impl RizinServer {
                 .to_error_data());
             }
         }
+        let fmt = p.format.unwrap_or(self.manager.config().default_format);
+        if fmt == OutputFormat::Text {
+            let slice = ops.as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let text = format_disasm_ops_text(slice);
+            return Ok(
+                self.text_result_meta(text, json!({ "format": "text", "returned": slice.len() }))
+            );
+        }
         Ok(self.json_result(ops))
     }
 
-    /// Disassemble a whole function (`pdfj`), its instructions paged.
+    /// Disassemble a whole function (`pdfj`), its instructions paged and
+    /// optionally sliced by address range or rendered as compact text.
     #[tool(
-        description = "Disassemble the function at a location as structured JSON (pdfj). \
-        Its instructions (`ops`) are paged with offset/limit like a listing; the page \
-        details are in `ops_page`.",
+        description = "Disassemble the function at a location as structured JSON \
+        (`format=\"json\"`, default) or compact multi-line text (`format=\"text\"`). \
+        Supports `start_addr`/`end_addr` mid-function slicing and `offset`/`limit` paging \
+        (page details are in `ops_page`).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn disassemble_function(
@@ -1452,8 +1467,72 @@ impl RizinServer {
         Parameters(p): Parameters<FunctionPageParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let suffix = at_suffix(&p.at).mcp()?;
+        let start_bound = match p.start_addr.as_deref() {
+            Some(s) => {
+                let resolved = self.resolve(s).await?;
+                Some(parse_address_u64(&resolved).ok_or_else(|| {
+                    RizinError::InvalidArgument {
+                        arg: s.to_string(),
+                        reason: "could not parse resolved start_addr".into(),
+                    }
+                    .to_error_data()
+                })?)
+            }
+            None => None,
+        };
+        let end_bound = match p.end_addr.as_deref() {
+            Some(s) => {
+                let resolved = self.resolve(s).await?;
+                Some(parse_address_u64(&resolved).ok_or_else(|| {
+                    RizinError::InvalidArgument {
+                        arg: s.to_string(),
+                        reason: "could not parse resolved end_addr".into(),
+                    }
+                    .to_error_data()
+                })?)
+            }
+            None => None,
+        };
+        if let (Some(lo), Some(hi)) = (start_bound, end_bound)
+            && lo > hi
+        {
+            return Err(RizinError::InvalidArgument {
+                arg: format!("0x{lo:x}..=0x{hi:x}"),
+                reason: "start_addr must not exceed end_addr".into(),
+            }
+            .to_error_data());
+        }
+
         let mut func = self.manager.cmdj(&format!("pdfj{suffix}")).await.mcp()?;
-        if let Some(Value::Array(ops)) = func.get_mut("ops").map(Value::take) {
+        let fmt = p.format.unwrap_or(self.manager.config().default_format);
+        if let Some(Value::Array(mut ops)) = func.get_mut("ops").map(Value::take) {
+            if start_bound.is_some() || end_bound.is_some() {
+                ops.retain(|op| {
+                    let Some(off) = op.get("offset").and_then(Value::as_u64) else {
+                        return false;
+                    };
+                    start_bound.is_none_or(|lo| off >= lo) && end_bound.is_none_or(|hi| off <= hi)
+                });
+            }
+            if fmt == OutputFormat::Text {
+                let mut page = paginate(ops, self.page(&p.page), usize::MAX);
+                let items = page["items"].take().as_array().cloned().unwrap_or_default();
+                if let Some(obj) = page.as_object_mut() {
+                    obj.remove("items");
+                }
+                let text = format_disasm_ops_text(&items);
+                let mut meta = json!({
+                    "format": "text",
+                    "ops_page": page,
+                });
+                if let Some(name) = func.get("name").cloned() {
+                    meta["name"] = name;
+                }
+                if let Some(addr) = func.get("addr").or_else(|| func.get("offset")).cloned() {
+                    meta["addr"] = addr;
+                }
+                return Ok(self.text_result_meta(text, meta));
+            }
             // Leave room for the rest of the function object and the page info.
             let rest = serde_json::to_string(&func).map_or(0, |s| s.len()) + 256;
             let budget = self.manager.config().max_output_bytes.saturating_sub(rest);
@@ -1463,16 +1542,20 @@ impl RizinServer {
                 obj.remove("items");
             }
             func["ops_page"] = page;
+        } else if fmt == OutputFormat::Text {
+            return Ok(self.text_result_meta(String::new(), json!({ "format": "text" })));
         }
         Ok(self.json_result(func))
     }
 
-    /// Decompile (`pdg`/`pdd`/pseudo).
+    /// Decompile (`pdg`/`pdd`/pseudo), with optional line pagination and
+    /// `[L:<n>][0x<addr>]| ` line prefixes via `pdgj`/`pdgo`.
     #[tool(
         description = "Decompile the function at a location to pseudo-C. `decompiler` selects \
         the engine: `auto` (default) tries rz-ghidra (pdg), then jsdec (pdd), then built-in \
         pseudo-disassembly of the function's basic blocks (pdr); or force `ghidra`, `jsdec`, \
-        or `pseudo`. rz-ghidra and jsdec are \
+        or `pseudo`. Supports 1-based `start_line`/`end_line` pagination and \
+        `include_line_prefix` (`[L:<n>][0x<addr>]| ` via pdgj/pdgo). rz-ghidra and jsdec are \
         optional plugins; see `decompilers` for what is installed. The engine actually used is \
         reported in structuredContent.",
         annotations(read_only_hint = true, open_world_hint = false)
@@ -1483,7 +1566,94 @@ impl RizinServer {
     ) -> Result<CallToolResult, ErrorData> {
         let suffix = at_suffix(&p.at).mcp()?;
         let which = p.decompiler.as_deref().unwrap_or("auto").to_lowercase();
+        let start_line = p
+            .start_line
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        let end_line = p.end_line.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        if let (Some(s), Some(e)) = (start_line, end_line)
+            && s > 0
+            && e > 0
+            && s > e
+        {
+            return Err(RizinError::InvalidArgument {
+                arg: format!("{s}..={e}"),
+                reason: "start_line must not exceed end_line".into(),
+            }
+            .to_error_data());
+        }
+        let include_prefix = p.include_line_prefix.unwrap_or(false);
+        let want_slice = start_line.is_some() || end_line.is_some();
+
+        // When `[L:n][0xaddr]| ` prefixes are requested and rz-ghidra is an
+        // eligible engine, prefer annotated `pdgj` (byte-offset -> line mapping)
+        // or `pdgo` (line-offset prefix) before falling back to plain decompile.
+        if include_prefix && matches!(which.as_str(), "auto" | "ghidra") {
+            let pdgj_cmd = format!("pdgj{suffix}");
+            if let Ok(out) = self.manager.exec(&pdgj_cmd).await
+                && let Ok(checked) = crate::backend::check(&pdgj_cmd, out)
+                && let Ok(val) = crate::backend::parse_json(&pdgj_cmd, &checked)
+                && let Some(code) = val.get("code").and_then(Value::as_str)
+                && !code.trim().is_empty()
+            {
+                let anns = val
+                    .get("annotations")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let (rendered, total, rs, re) =
+                    format_decompile_annotated(code, anns, start_line, end_line, true);
+                let mut meta = json!({
+                    "decompiler": "ghidra",
+                    "skipped": {},
+                    "total_lines": total,
+                    "start_line": rs,
+                    "end_line": re,
+                    "include_line_prefix": true,
+                });
+                if re < total {
+                    meta["truncated"] = json!(true);
+                }
+                return Ok(self.text_result_meta(rendered, meta));
+            }
+            let pdgo_cmd = format!("pdgo{suffix}");
+            if let Ok(out) = self.manager.exec(&pdgo_cmd).await
+                && let Ok(checked) = crate::backend::check(&pdgo_cmd, out)
+                && !checked.output.trim().is_empty()
+            {
+                let (rendered, total, rs, re) =
+                    format_decompile_lines(&checked.output, start_line, end_line, true);
+                let mut meta = json!({
+                    "decompiler": "ghidra",
+                    "skipped": {},
+                    "total_lines": total,
+                    "start_line": rs,
+                    "end_line": re,
+                    "include_line_prefix": true,
+                });
+                if re < total {
+                    meta["truncated"] = json!(true);
+                }
+                return Ok(self.text_result_meta(rendered, meta));
+            }
+        }
+
         let (engine, text, skipped) = self.decompile_text(&suffix, &which).await?;
+        if include_prefix || want_slice {
+            let (rendered, total, rs, re) =
+                format_decompile_lines(&text, start_line, end_line, include_prefix);
+            let mut meta = json!({
+                "decompiler": engine,
+                "skipped": skipped,
+                "total_lines": total,
+                "start_line": rs,
+                "end_line": re,
+                "include_line_prefix": include_prefix,
+            });
+            if re < total {
+                meta["truncated"] = json!(true);
+            }
+            return Ok(self.text_result_meta(rendered, meta));
+        }
         Ok(self.text_result_meta(text, json!({ "decompiler": engine, "skipped": skipped })))
     }
 
@@ -1527,9 +1697,12 @@ impl RizinServer {
         Ok(self.json_result(result))
     }
 
-    /// Hexdump (`pxj`).
+    /// Hexdump (`pxj`), as structured JSON or canonical 16-byte text with
+    /// `omlj`-aware `??`/`?` unmapped markers.
     #[tool(
-        description = "Hexdump bytes at a location (default 64 bytes) as structured JSON (pxj).",
+        description = "Hexdump bytes at a location (default 64 bytes) as structured JSON \
+        (`format=\"json\"`, default) or compact 16-byte canonical text (`format=\"text\"`, \
+        marking unmapped holes as `??`/`?` via `omlj`).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn hexdump(
@@ -1538,6 +1711,57 @@ impl RizinServer {
     ) -> Result<CallToolResult, ErrorData> {
         let count = clamp_count(p.count, 64, self.manager.config().max_bytes);
         let suffix = at_suffix(&p.at).mcp()?;
+        let fmt = p.format.unwrap_or(self.manager.config().default_format);
+        if fmt == OutputFormat::Text {
+            let base_str = match p.at.as_deref() {
+                Some(loc) => self.resolve(loc).await?,
+                None => self.manager.cmd("s").await.mcp()?.trim().to_string(),
+            };
+            let base_addr = parse_address_u64(&base_str).ok_or_else(|| {
+                RizinError::InvalidArgument {
+                    arg: p.at.clone().unwrap_or(base_str.clone()),
+                    reason: "could not resolve starting address".into(),
+                }
+                .to_error_data()
+            })?;
+            let omlj = self.cmdj_optional("omlj", json!([])).await?;
+            let maps = extract_io_map_ranges(&omlj);
+            let end_excl = base_addr.saturating_add(count);
+            if !maps.is_empty()
+                && !maps
+                    .iter()
+                    .any(|&(from, to)| from < end_excl && to > base_addr)
+            {
+                return Err(RizinError::InvalidArgument {
+                    arg: p.at.clone().unwrap_or_else(|| format!("0x{base_addr:x}")),
+                    reason: "nothing readable is mapped there".into(),
+                }
+                .to_error_data());
+            }
+            let raw = self
+                .manager
+                .cmdj(&format!("pxj {count}{suffix}"))
+                .await
+                .mcp()?;
+            let bytes: Vec<u8> = raw
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64().map(|n| (n & 0xff) as u8))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (text, unmapped) = format_hexdump_text(base_addr, &bytes, &maps);
+            return Ok(self.text_result_meta(
+                text,
+                json!({
+                    "format": "text",
+                    "address": format!("0x{base_addr:x}"),
+                    "length": bytes.len(),
+                    "unmapped_bytes": unmapped,
+                }),
+            ));
+        }
         Ok(self.json_result(
             self.manager
                 .cmdj(&format!("pxj {count}{suffix}"))

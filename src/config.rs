@@ -5,6 +5,70 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Verified Rizin configuration commands applied on startup (both `Api` and
+/// `Pipe` backends) and re-applied after `.rzdb` project loads (`Po`) so
+/// human-oriented visual bloat (ANSI color, UTF-8 box drawing, ASCII jump
+/// arrows, hex opcode columns, banners) never pollutes MCP output.
+pub const AGENT_CONFIG_COMMANDS: &[&str] = &[
+    "e scr.color=0",
+    "e scr.interactive=false",
+    "e scr.html=false",
+    "e scr.utf8=false",
+    "e scr.prompt=false",
+    "e scr.null=false",
+    "e scr.pager=",
+    "e scr.columns=240",
+    "e scr.last=false",
+    "e scr.histsave=false",
+    "e scr.pf.short=true",
+    "e cfg.fortunes=false",
+    "e cfg.seek.silent=true",
+    "e log.colors=false",
+    "e asm.lines=false",
+    "e asm.lines.fcn=false",
+    "e asm.lines.bb=false",
+    "e asm.lines.out=false",
+    "e asm.bytes=false",
+    "e asm.marks=false",
+    "e asm.tabs=0",
+    "e asm.tabs.off=0",
+    "e asm.var.summary=2",
+    "e asm.sub.varonly=true",
+    "e asm.sub.rel=true",
+    "e asm.cmt.col=1",
+    "e asm.cmt.off=false",
+    "e asm.xrefs.max=5",
+    "e asm.xrefs.fold=5",
+    "e asm.flags.limit=3",
+    "e asm.flags.inline=true",
+    "e asm.hints=false",
+    "e asm.noisy=false",
+    "e asm.emu=false",
+    "e hex.compact=true",
+    "e hex.cols=16",
+    "e hex.header=false",
+    "e io.unalloc=true",
+    "e io.unalloc.ch=?",
+    "e search.show_progress=false",
+    "e search.maxhits=500",
+    "e bin.relocs=true",
+    "e bin.demangle=true",
+];
+
+/// Output representation for disassembly and hexdump tools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormat {
+    /// Structured JSON (the default, preserving backwards compatibility).
+    #[default]
+    Json,
+    /// Compact multi-line plain text optimized for LLM token budgets.
+    Text,
+}
+
 /// Which backend the server uses to talk to Rizin.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Transport {
@@ -66,6 +130,13 @@ pub struct ServerConfig {
     /// Maximum number of concurrent live sessions (pipe backend; the in-process
     /// API backend always allows at most one live core at a time).
     pub max_sessions: usize,
+    /// Optional Rizin startup script (`rizinrc`) sourced via `. <path>` after
+    /// applying [`AGENT_CONFIG_COMMANDS`]. By default the pipe backend passes
+    /// `-N` so host `~/.rizinrc` files cannot perturb MCP output.
+    pub rizinrc: Option<PathBuf>,
+    /// Default output format for `disassemble`, `disassemble_function`, and
+    /// `hexdump` when the tool call omits `format`.
+    pub default_format: OutputFormat,
 }
 
 impl Default for ServerConfig {
@@ -85,6 +156,8 @@ impl Default for ServerConfig {
             sigdb_path: None,
             allowed_roots: Vec::new(),
             max_sessions: 8,
+            rizinrc: None,
+            default_format: OutputFormat::Json,
         }
     }
 }

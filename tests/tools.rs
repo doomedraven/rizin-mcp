@@ -1728,3 +1728,207 @@ async fn reference_tool_searches_live_command_tree() {
         }
     }
 }
+
+#[tokio::test]
+async fn agentic_config_and_rizinrc_survive_project_reload() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("rizin-mcp-rc-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let rc_path = dir.join("custom.rizinrc");
+    let proj_path = dir.join("proj.rzdb");
+    let bin_path = dir.join("sample.bin");
+    std::fs::write(&rc_path, "e asm.cmt.col=55\n").expect("write rizinrc");
+    std::fs::write(&bin_path, [0x90u8; 32]).expect("write sample");
+
+    for t in transports() {
+        let rc_clone = rc_path.clone();
+        let s = Session::start(t, move |c| {
+            c.allow_write = true;
+            c.rizinrc = Some(rc_clone);
+        })
+        .await;
+        s.ok(
+            "open_file",
+            json!({ "path": bin_path.to_string_lossy(), "analysis": "none" }),
+        )
+        .await;
+
+        let check_eval = |k: &'static str, expected: &'static str| {
+            let s = &s;
+            async move {
+                let r = s
+                    .call("command", json!({ "command": format!("e {k}") }))
+                    .await
+                    .expect("eval");
+                let got = r.content[0].as_text().unwrap().text.trim().to_string();
+                assert_eq!(got, expected, "{t:?}: e {k}");
+            }
+        };
+        check_eval("scr.color", "0").await;
+        check_eval("asm.lines", "false").await;
+        check_eval("asm.bytes", "false").await;
+        check_eval("hex.compact", "true").await;
+        check_eval("bin.relocs", "true").await;
+        check_eval("asm.cmt.col", "55").await;
+
+        // Mutate a display setting, save `.rzdb`, reopen via `project`, and
+        // confirm `apply_agent_config` + `--rizinrc` are restored after `Po`.
+        s.call(
+            "command",
+            json!({ "command": "e asm.lines=true; e asm.cmt.col=20" }),
+        )
+        .await
+        .expect("mutate");
+        s.ok(
+            "save_project",
+            json!({ "path": proj_path.to_string_lossy() }),
+        )
+        .await;
+        s.ok(
+            "open_file",
+            json!({
+                "path": bin_path.to_string_lossy(),
+                "project": proj_path.to_string_lossy(),
+                "analysis": "none",
+            }),
+        )
+        .await;
+        check_eval("asm.lines", "false").await;
+        check_eval("asm.cmt.col", "55").await;
+        let _ = std::fs::remove_file(&proj_path);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn compact_text_format_and_decompile_pagination() {
+    use rizin_mcp::config::OutputFormat;
+    for t in transports() {
+        let s = Session::start(t, |c| {
+            c.default_format = OutputFormat::Text;
+        })
+        .await;
+        s.ok(
+            "open_file",
+            json!({ "path": target(), "analysis": "basic" }),
+        )
+        .await;
+
+        // Default text format on `disassemble`, `disassemble_function`, `hexdump`.
+        let dis = s
+            .call("disassemble", json!({ "at": "entry0", "count": 4 }))
+            .await
+            .expect("disassemble text");
+        let dis_text = dis.content[0].as_text().unwrap().text.as_str();
+        assert!(dis_text.contains("0x"), "{t:?}: {dis_text}");
+        assert_eq!(
+            dis.structured_content.as_ref().unwrap()["format"],
+            "text",
+            "{t:?}"
+        );
+
+        // Pick a real analyzed function dynamically (stripped Debian/gLinux
+        // glibc 2.34+ binaries without endbr64 do not always get a `main` flag).
+        let funcs = s.items("list_functions", json!({ "limit": 200 })).await;
+        let func_at = funcs
+            .iter()
+            .filter(|f| f["size"].as_u64().unwrap_or(0) >= 32)
+            .max_by_key(|f| f["size"].as_u64().unwrap_or(0))
+            .and_then(|f| f["offset"].as_u64())
+            .map(|o| format!("0x{o:x}"))
+            .unwrap_or_else(|| "entry0".to_string());
+
+        let fdis = s
+            .call(
+                "disassemble_function",
+                json!({ "at": func_at, "limit": 5, "format": "text" }),
+            )
+            .await
+            .expect("disassemble_function text");
+        let fdis_text = fdis.content[0].as_text().unwrap().text.as_str();
+        assert!(fdis_text.contains("0x"), "{t:?}: {fdis_text}");
+        assert_eq!(
+            fdis.structured_content.as_ref().unwrap()["ops_page"]["returned"],
+            5,
+            "{t:?}"
+        );
+
+        // Explicit `format: "json"` overrides server `--default-format text`.
+        let fjson = s
+            .ok(
+                "disassemble_function",
+                json!({ "at": func_at, "limit": 3, "format": "json" }),
+            )
+            .await;
+        assert_eq!(fjson["ops"].as_array().map(Vec::len), Some(3), "{t:?}");
+
+        // Mid-function address slicing (`start_addr`..=`end_addr`).
+        let first_op = fjson["ops"][0]["offset"].as_u64().expect("offset0");
+        let second_op = fjson["ops"][1]["offset"].as_u64().expect("offset1");
+        let sliced = s
+            .ok(
+                "disassemble_function",
+                json!({
+                    "at": func_at,
+                    "start_addr": format!("0x{first_op:x}"),
+                    "end_addr": format!("0x{second_op:x}"),
+                    "format": "json",
+                }),
+            )
+            .await;
+        assert_eq!(sliced["ops"].as_array().map(Vec::len), Some(2), "{t:?}");
+
+        // Canonical text hexdump (mapped) and rejection of fully unmapped ranges.
+        let hd = s
+            .call("hexdump", json!({ "at": "entry0", "count": 32 }))
+            .await
+            .expect("hexdump text");
+        let hd_text = hd.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            hd_text.contains('|') && hd_text.contains("0x"),
+            "{t:?}: {hd_text}"
+        );
+        assert_eq!(
+            hd.structured_content.as_ref().unwrap()["unmapped_bytes"],
+            0,
+            "{t:?}"
+        );
+        let unmapped_err = s
+            .call(
+                "hexdump",
+                json!({ "at": "0xdeadbeef", "count": 16, "format": "text" }),
+            )
+            .await
+            .expect_err("unmapped hexdump");
+        assert!(
+            unmapped_err.message.contains("nothing readable is mapped"),
+            "{t:?}: {}",
+            unmapped_err.message
+        );
+
+        // Paginated & prefixed decompile preserves absolute line numbers.
+        let dec = s
+            .call(
+                "decompile",
+                json!({
+                    "at": func_at,
+                    "decompiler": "pseudo",
+                    "start_line": 2,
+                    "end_line": 4,
+                    "include_line_prefix": true,
+                }),
+            )
+            .await
+            .expect("decompile paged");
+        let dec_text = dec.content[0].as_text().unwrap().text.as_str();
+        assert!(dec_text.contains("[L:2]| "), "{t:?}: {dec_text}");
+        let meta = dec.structured_content.unwrap();
+        assert_eq!(meta["start_line"], 2, "{t:?}: {meta}");
+        assert!(meta["total_lines"].as_u64().unwrap() >= 2, "{t:?}: {meta}");
+    }
+}
