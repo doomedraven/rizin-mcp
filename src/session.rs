@@ -34,6 +34,8 @@ tokio::task_local! {
     static SCOPED_SESSION: Option<String>;
     /// Optional cancellation token bound for the current MCP request.
     static SCOPED_CANCEL: Option<CancellationToken>;
+    /// Optional per-call output-byte cap (`<= config.max_output_bytes`).
+    static SCOPED_MAX_OUTPUT: Option<usize>;
 }
 
 /// How much automatic analysis to run when opening a file.
@@ -74,6 +76,9 @@ pub struct OpenOptions {
     /// Optional Rizin `.rzdb` project file to load (if existing) and bind for
     /// future saves.
     pub project: Option<String>,
+    /// Optional append-only `.rz` mutation journal on disk (requires
+    /// `allow_write`). Replayed if present on open and appended on mutations.
+    pub journal_path: Option<String>,
     /// Open as an additional concurrent session instead of replacing the active
     /// session (requires `--transport pipe` when another session is open).
     pub new_session: bool,
@@ -101,6 +106,7 @@ impl Default for OpenOptions {
             analysis: AnalysisLevel::Basic,
             write: false,
             project: None,
+            journal_path: None,
             new_session: false,
             reuse: false,
             client_id: None,
@@ -222,6 +228,8 @@ struct Slot {
     ended: Option<String>,
     /// The file the journal belongs to.
     journal_file: Option<String>,
+    /// Optional on-disk append-only `.rz` journal path.
+    journal_path: Option<PathBuf>,
     /// The state-changing commands run through the tools since the file was
     /// opened.
     journal: Vec<String>,
@@ -319,6 +327,9 @@ pub struct OpenInfo {
     /// Bound `.rzdb` project file path, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Bound append-only `.rz` mutation journal path, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_path: Option<String>,
     /// Whether write mode is enabled.
     pub write: bool,
     /// The analysis level that was applied.
@@ -348,6 +359,9 @@ pub struct SessionState {
     /// Bound `.rzdb` project file path, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Bound append-only `.rz` mutation journal path, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_path: Option<String>,
     /// Whether write mode is enabled.
     pub write: bool,
     /// The applied analysis level, if a file is open.
@@ -370,6 +384,9 @@ pub struct SessionSummary {
     /// Bound `.rzdb` project path, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Bound append-only `.rz` mutation journal path, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_path: Option<String>,
     /// Whether write mode is enabled.
     pub write: bool,
     /// Applied analysis level.
@@ -437,9 +454,38 @@ impl SessionManager {
     where
         F: Future<Output = T>,
     {
-        SCOPED_SESSION
-            .scope(session_id, SCOPED_CANCEL.scope(cancel, fut))
+        self.scope_request_with_limits(session_id, cancel, None, fut)
             .await
+    }
+
+    /// Run `fut` with `session_id`, `cancel`, and an optional per-call output
+    /// byte cap (`max_output_bytes`) scoped for the request.
+    pub async fn scope_request_with_limits<F, T>(
+        &self,
+        session_id: Option<String>,
+        cancel: Option<CancellationToken>,
+        max_output_bytes: Option<usize>,
+        fut: F,
+    ) -> T
+    where
+        F: Future<Output = T>,
+    {
+        SCOPED_SESSION
+            .scope(
+                session_id,
+                SCOPED_CANCEL.scope(cancel, SCOPED_MAX_OUTPUT.scope(max_output_bytes, fut)),
+            )
+            .await
+    }
+
+    /// Effective output byte ceiling for the current request (honoring any
+    /// per-call override clamped to `<= config.max_output_bytes`).
+    pub fn effective_max_output_bytes(&self) -> usize {
+        let ceiling = self.config.max_output_bytes;
+        match SCOPED_MAX_OUTPUT.try_with(|v| *v).ok().flatten() {
+            Some(req) => req.clamp(256, ceiling.max(256)),
+            None => ceiling,
+        }
     }
 
     fn current_scoped_session() -> Option<String> {
@@ -732,6 +778,20 @@ impl SessionManager {
             Some(p) if !p.trim().is_empty() => Some(self.validate_project_path(p)?),
             _ => None,
         };
+        let journal_path = match opts.journal_path.as_deref() {
+            Some(jp) if !jp.trim().is_empty() => {
+                if !self.config.allow_write {
+                    return Err(RizinError::NotPermitted(
+                        "journal_path writes to disk; start the server with --allow-write".into(),
+                    ));
+                }
+                let trimmed = jp.trim();
+                crate::util::validate_contained_path(trimmed, &self.config.allowed_roots)?;
+                crate::util::validate_script_extension(trimmed)?;
+                Some(PathBuf::from(trimmed))
+            }
+            _ => None,
+        };
         let arch = match opts.arch.as_deref() {
             Some(a) if !a.trim().is_empty() => Some(crate::util::validate_arch(a)?),
             _ => None,
@@ -796,6 +856,10 @@ impl SessionManager {
                         reused: true,
                         file: sess.file.clone(),
                         project: sess.project.clone(),
+                        journal_path: slot
+                            .journal_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned()),
                         write: sess.write,
                         analysis: sess.analysis,
                         info,
@@ -912,6 +976,32 @@ impl SessionManager {
                 analysis_error = Some(e.to_string());
             }
         }
+        // Replay any existing on-disk `.rz` journal so annotations survive crashes/restarts.
+        let mut replayed_journal: Vec<String> = Vec::new();
+        if let Some(ref jpath) = journal_path
+            && jpath.is_file()
+        {
+            let meta = std::fs::metadata(jpath).map_err(|e| {
+                RizinError::Io(format!("cannot stat journal {}: {e}", jpath.display()))
+            })?;
+            if meta.len() > 2 * 1024 * 1024 {
+                return Err(RizinError::InvalidArgument {
+                    arg: jpath.to_string_lossy().into_owned(),
+                    reason: "journal_path exceeds 2 MiB replay limit".into(),
+                });
+            }
+            let content = std::fs::read_to_string(jpath).map_err(|e| {
+                RizinError::Io(format!("cannot read journal {}: {e}", jpath.display()))
+            })?;
+            for line in content.lines() {
+                if let Some(cmd) = crate::util::filter_script_line(line, self.config.allow_raw)? {
+                    let out = backend.exec(cmd).await?;
+                    if check(cmd, out).is_ok() {
+                        replayed_journal.push(cmd.to_string());
+                    }
+                }
+            }
+        }
         let info = backend.cmdj("ij").await.unwrap_or(Value::Null);
         let summary = if opts.include_summary {
             Some(Self::collect_triage_summary(&backend).await)
@@ -924,6 +1014,9 @@ impl SessionManager {
         let mut leases = BTreeMap::new();
         leases.insert(lease_id.clone(), client_label);
 
+        let journal_path_str = journal_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
         let session = Session {
             backend,
             file: path.to_string(),
@@ -939,7 +1032,8 @@ impl SessionManager {
                 session: Some(session),
                 ended: None,
                 journal_file: Some(path.to_string()),
-                journal: Vec::new(),
+                journal_path,
+                journal: replayed_journal,
                 leases,
                 command_tree: None,
                 mutation_rev: 0,
@@ -967,6 +1061,7 @@ impl SessionManager {
             reused: false,
             file: path.to_string(),
             project,
+            journal_path: journal_path_str,
             write: opts.write,
             analysis: opts.analysis,
             info,
@@ -1259,6 +1354,10 @@ impl SessionManager {
                     session_id: entry.id.clone(),
                     file: sess.file.clone(),
                     project: sess.project.clone(),
+                    journal_path: slot
+                        .journal_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
                     write: sess.write,
                     analysis: sess.analysis,
                     active: active.as_deref() == Some(entry.id.as_str()),
@@ -1306,12 +1405,29 @@ impl SessionManager {
     }
 
     /// Record a command that changed the analysis or the bytes, for
-    /// [`Self::journal`], and invalidate the session's SQLite mirror.
+    /// [`Self::journal`], append it to any configured on-disk `.rz` journal,
+    /// and invalidate the session's SQLite mirror.
     pub async fn record(&self, cmd: String) {
         if let Ok(Some(managed)) = self.resolve_entry(None).await {
-            let mut slot = managed.inner.lock().await;
-            slot.journal.push(cmd);
-            slot.mutation_rev = slot.mutation_rev.wrapping_add(1);
+            let disk_path = {
+                let mut slot = managed.inner.lock().await;
+                slot.journal.push(cmd.clone());
+                slot.mutation_rev = slot.mutation_rev.wrapping_add(1);
+                slot.journal_path.clone()
+            };
+            if let Some(path) = disk_path {
+                use std::io::Write;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.create(true).append(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                if let Ok(mut f) = opts.open(&path) {
+                    let _ = writeln!(f, "{cmd}");
+                }
+            }
         }
     }
 
@@ -1496,6 +1612,7 @@ impl SessionManager {
                 session_id: None,
                 file: None,
                 project: None,
+                journal_path: None,
                 write: false,
                 analysis: None,
                 lease_count: 0,
@@ -1517,6 +1634,7 @@ impl SessionManager {
                 session_id: None,
                 file: None,
                 project: None,
+                journal_path: None,
                 write: false,
                 analysis: None,
                 lease_count: 0,
@@ -1537,6 +1655,7 @@ impl SessionManager {
                 session_id: None,
                 file: None,
                 project: None,
+                journal_path: None,
                 write: false,
                 analysis: None,
                 lease_count: 0,
@@ -1549,6 +1668,10 @@ impl SessionManager {
                 session_id: Some(managed.id.clone()),
                 file: Some(s.file.clone()),
                 project: s.project.clone(),
+                journal_path: slot
+                    .journal_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
                 write: s.write,
                 analysis: Some(s.analysis),
                 lease_count: slot.leases.len(),
@@ -1559,6 +1682,7 @@ impl SessionManager {
                 session_id: None,
                 file: None,
                 project: None,
+                journal_path: None,
                 write: false,
                 analysis: None,
                 lease_count: 0,

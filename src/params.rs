@@ -34,6 +34,11 @@ pub struct OpenFileParams {
     /// `close_file(save=true)`.
     #[serde(default)]
     pub project: Option<String>,
+    /// Optional append-only `.rz` mutation journal file on disk (requires
+    /// `--allow-write` and honors `--allowed-root`). Replays safe recorded
+    /// commands if the file already exists on open and appends new mutations.
+    #[serde(default)]
+    pub journal_path: Option<String>,
     /// Open as an additional concurrent session instead of replacing the active
     /// session (requires `--transport pipe` when another session is open).
     #[serde(default)]

@@ -1211,6 +1211,56 @@ pub fn format_decompile_lines(
     (out, total, s_idx + 1, e_idx)
 }
 
+/// Filter a single `.rz` script or journal line for replay.
+///
+/// Returns `Ok(Some(trimmed))` if the line should be executed, `Ok(None)` if it
+/// is blank, a comment, or a skipped lifecycle command (`Ps`/`Po`/`q`/`quit`),
+/// or `Err` if `--no-raw` disallows the command or it contains shell
+/// metacharacters.
+pub fn filter_script_line(line: &str, allow_raw: bool) -> Result<Option<&str>, RizinError> {
+    let s = line.trim();
+    if s.is_empty() || s.starts_with('#') {
+        return Ok(None);
+    }
+    let head = s.split_whitespace().next().unwrap_or("");
+    if matches!(head, "Ps" | "Po" | "q" | "q!" | "quit") {
+        return Ok(None);
+    }
+    if !allow_raw {
+        let allowed_head = matches!(
+            head,
+            "afn"
+                | "afvn"
+                | "afs"
+                | "CC"
+                | "CCu"
+                | "CC-"
+                | "f"
+                | "f+"
+                | "f-"
+                | "fs"
+                | "s"
+                | "af"
+                | "td"
+                | "tl"
+                | "wx"
+        );
+        let has_meta = s.contains('!')
+            || s.contains("$(")
+            || s.contains('`')
+            || s.contains(';')
+            || s.contains('|')
+            || s.contains('>')
+            || s.contains('<');
+        if !allowed_head || has_meta {
+            return Err(RizinError::NotPermitted(format!(
+                "script line blocked under --no-raw: {s}"
+            )));
+        }
+    }
+    Ok(Some(s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

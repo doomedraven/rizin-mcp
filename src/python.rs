@@ -140,11 +140,30 @@ class _RzProxy:
             include_callees=bool(include_callees),
         )
 
+    def decompile_batch(self, addresses, *, decompiler="auto", max_lines_per_func=150, include_callees=True, include_line_prefix=True):
+        return self._rpc(
+            "decompile_batch",
+            addresses=[str(a) for a in addresses],
+            decompiler=str(decompiler),
+            max_lines_per_func=int(max_lines_per_func),
+            include_callees=bool(include_callees),
+            include_line_prefix=bool(include_line_prefix),
+        )
+
     def disassemble(self, addr=None, count=32):
         return self._rpc("disassemble", at=None if addr is None else str(addr), count=int(count))
 
     def hexdump(self, addr=None, length=128):
         return self._rpc("hexdump", at=None if addr is None else str(addr), length=int(length))
+
+    def view_memory(self, addr=None, length=128, *, mode="auto", struct_type=None):
+        return self._rpc(
+            "view_memory",
+            at=None if addr is None else str(addr),
+            length=int(length),
+            mode=str(mode),
+            struct_type=struct_type,
+        )
 
     def search_memory(self, query="", *, mode="hex", width=None, max_hits=50, case_sensitive=False, encoding="ascii"):
         return self._rpc(
