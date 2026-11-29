@@ -25,6 +25,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 base64 = "0.22.1"
 clap = { version = "4.6.1", features = ["derive"] }
 rmcp = { version = "3.8.0", features = ["server", "transport-io"] }
+rusqlite = { version = "0.35", features = ["bundled", "hooks"], optional = true }
 schemars = "1.2.1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
@@ -52,8 +53,10 @@ rmcp = { version = "3.8.0", features = ["client", "server", "transport-io"] }
 # be discoverable via pkg-config at build time. Disable defaults
 # (`--no-default-features`) to build a minimal pipe+stdio server that needs no
 # Rizin libraries or HTTP dependencies to compile.
-default = ["api", "http"]
+default = ["api", "http", "sqlite"]
 api = []
+# Read-only per-session SQLite WAL mirror (`sql_query` tool).
+sqlite = ["dep:rusqlite"]
 # Streamable HTTP (with SSE streaming) server transport and Bearer auth.
 http = [
     "rmcp/transport-streamable-http-server",

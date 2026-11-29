@@ -225,6 +225,12 @@ struct Slot {
     leases: BTreeMap<String, String>,
     /// Cached flattened `?+j` command reference entries for this session.
     command_tree: Option<Arc<Vec<Value>>>,
+    /// Monotonic revision bumped whenever analysis, annotations, or bytes
+    /// change, used to invalidate the per-session SQLite mirror automatically.
+    mutation_rev: u64,
+    /// Lazily populated read-only SQLite WAL mirror for `sql_query`.
+    #[cfg(feature = "sqlite")]
+    sqlite: Option<crate::sqlite::SqliteMirror>,
 }
 
 impl Slot {
@@ -234,6 +240,10 @@ impl Slot {
         self.ended = Some(reason);
         self.leases.clear();
         self.command_tree = None;
+        #[cfg(feature = "sqlite")]
+        {
+            self.sqlite = None;
+        }
     }
 }
 
@@ -830,6 +840,10 @@ impl SessionManager {
                 slot.ended = None;
                 slot.session = None;
                 slot.leases.clear();
+                #[cfg(feature = "sqlite")]
+                {
+                    slot.sqlite = None;
+                }
             }
         }
 
@@ -921,6 +935,9 @@ impl SessionManager {
                 journal: Vec::new(),
                 leases,
                 command_tree: None,
+                mutation_rev: 0,
+                #[cfg(feature = "sqlite")]
+                sqlite: None,
             }),
         });
 
@@ -1182,6 +1199,10 @@ impl SessionManager {
         let journal = slot.journal.clone();
         slot.ended = None;
         slot.session = None;
+        #[cfg(feature = "sqlite")]
+        {
+            slot.sqlite = None;
+        }
         drop(slot);
 
         {
@@ -1272,11 +1293,84 @@ impl SessionManager {
     }
 
     /// Record a command that changed the analysis or the bytes, for
-    /// [`Self::journal`].
+    /// [`Self::journal`], and invalidate the session's SQLite mirror.
     pub async fn record(&self, cmd: String) {
         if let Ok(Some(managed)) = self.resolve_entry(None).await {
-            managed.inner.lock().await.journal.push(cmd);
+            let mut slot = managed.inner.lock().await;
+            slot.journal.push(cmd);
+            slot.mutation_rev = slot.mutation_rev.wrapping_add(1);
         }
+    }
+
+    /// Increment the session's mutation revision so the next `sql_query`
+    /// rebuilds its SQLite mirror from fresh Rizin state.
+    pub async fn bump_mutation_rev(&self) {
+        if let Ok(Some(managed)) = self.resolve_entry(None).await {
+            let mut slot = managed.inner.lock().await;
+            slot.mutation_rev = slot.mutation_rev.wrapping_add(1);
+        }
+    }
+
+    /// Execute one or more validated read-only SQL statements against the
+    /// active (or scoped) session's lazily populated SQLite WAL mirror.
+    ///
+    /// # Errors
+    /// Returns [`RizinError::NoFileOpen`], [`RizinError::SessionClosed`],
+    /// [`RizinError::NotPermitted`], [`RizinError::InvalidArgument`],
+    /// [`RizinError::Cancelled`], or [`RizinError::Io`].
+    #[cfg(feature = "sqlite")]
+    pub async fn sql_query(
+        &self,
+        statements: &[String],
+        max_rows: usize,
+        refresh: bool,
+        format_hex: bool,
+    ) -> Result<Value, RizinError> {
+        for stmt in statements {
+            crate::sqlite::validate_readonly_statement(stmt)?;
+        }
+        let Some(managed) = self.resolve_entry(None).await? else {
+            return Err(RizinError::NoFileOpen);
+        };
+        let mut slot = managed.inner.lock().await;
+        if slot.session.as_ref().is_none() {
+            return Err(RizinError::NoFileOpen);
+        }
+        if slot.session.as_ref().is_some_and(|s| !s.backend.is_alive()) {
+            let reason = RizinError::SessionClosed.to_string();
+            slot.end(reason.clone());
+            let jfile = slot.journal_file.clone();
+            let journal = slot.journal.clone();
+            drop(slot);
+            self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                .await;
+            return Err(RizinError::SessionClosed);
+        }
+
+        let needed = crate::sqlite::extract_referenced_tables(statements);
+        let rev = slot.mutation_rev;
+        if slot.sqlite.is_none() {
+            slot.sqlite = Some(crate::sqlite::SqliteMirror::create(rev)?);
+        }
+        let db_path = {
+            let Slot {
+                session, sqlite, ..
+            } = &mut *slot;
+            let sess = session.as_ref().expect("checked above");
+            let mirror = sqlite.as_mut().expect("initialized above");
+            mirror
+                .sync_tables(&sess.backend, rev, refresh, &needed)
+                .await?;
+            mirror.path().to_path_buf()
+        };
+
+        let stmts = statements.to_vec();
+        let cancel = Self::current_scoped_cancel();
+        tokio::task::spawn_blocking(move || {
+            crate::sqlite::run_readonly_queries(&db_path, &stmts, max_rows, format_hex, cancel)
+        })
+        .await
+        .map_err(|e| RizinError::Io(format!("sqlite query task failed: {e}")))?
     }
 
     /// The file of the target (or last closed active) session and the

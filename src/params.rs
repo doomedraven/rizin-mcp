@@ -746,6 +746,33 @@ pub struct ReferenceParams {
     pub page: PageParams,
 }
 
+/// Parameters for `sql_query`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct SqlQueryParams {
+    /// Read-only SQL statement (`SELECT`, `WITH ...`, or schema `PRAGMA
+    /// table_info`/`table_list`). Multiple `;`-separated statements are
+    /// executed as a batch. Supports `0x...` hex literals and unsigned 64-bit
+    /// comparisons.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Optional list of up to 16 read-only SQL statements to run in one call.
+    #[serde(default)]
+    pub queries: Option<Vec<String>>,
+    /// Maximum rows returned per statement (default 200, max 2000).
+    #[serde(default)]
+    pub max_rows: Option<u64>,
+    /// Force rebuilding the session's SQLite mirror from Rizin before running
+    /// the query (default `false`; mutations invalidate automatically).
+    #[serde(default)]
+    pub refresh: Option<bool>,
+    /// Format address columns as `0x...` hex strings (default `true`).
+    #[serde(default)]
+    pub format_hex: Option<bool>,
+    /// Output representation: `text` or `json` (defaults to `--default-format`).
+    #[serde(default)]
+    pub format: Option<OutputFormat>,
+}
+
 /// Parameters for FLIRT tools that take a signature file path.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FlirtFileParams {
