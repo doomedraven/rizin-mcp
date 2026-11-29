@@ -28,8 +28,9 @@ use crate::util::{
     at_suffix, clamp_count, extract_io_map_ranges, format_decompile_annotated,
     format_decompile_lines, format_disasm_ops_text, format_hexdump_text, gadget_matches_exactly,
     parse_address_u64, parse_hex_bytes, parse_instructions, parse_rop_query, quote_arg,
-    search_command_tree, to_hex, validate_algo, validate_contained_path, validate_flag_name,
-    validate_location, validate_number, validate_project_extension,
+    search_command_tree, strip_rz_ghidra_warnings, to_hex, validate_algo, validate_contained_path,
+    validate_flag_name, validate_location, validate_number, validate_project_extension,
+    validate_script_extension,
 };
 
 /// Resources exposed by the server: `(uri, display name, rizin JSON command)`.
@@ -77,7 +78,7 @@ sym.imp.printf). For anything not covered by a dedicated tool, use `command` (te
 `command_json` (parsed JSON) to run a raw Rizin command.";
 
 /// The raw passthrough tools, offered only without `--no-raw`.
-pub const RAW_TOOLS: &[&str] = &["command", "command_json"];
+pub const RAW_TOOLS: &[&str] = &["command", "command_json", "command_batch"];
 
 /// The tools that modify the file or write to disk, offered only with
 /// `--allow-write`.
@@ -99,6 +100,7 @@ pub const ANNOTATION_TOOLS: &[&str] = &[
     "set_flag",
     "remove_flag",
     "set_function_signature",
+    "annotate_batch",
 ];
 
 /// The debugger tools, offered only with `--allow-debug`.
@@ -692,11 +694,25 @@ impl RizinServer {
             .project
             .as_deref()
             .is_some_and(|proj| std::path::Path::new(proj).is_file());
-        let analysis = p.analysis.unwrap_or(if existing_project {
+        let has_raw_arch = p.arch.as_deref().is_some_and(|a| !a.trim().is_empty());
+        let analysis = p.analysis.unwrap_or(if existing_project || has_raw_arch {
             AnalysisLevel::None
         } else {
             AnalysisLevel::Basic
         });
+        let base_addr = match p.base_addr.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(parse_address_u64(raw).ok_or_else(|| {
+                    RizinError::InvalidArgument {
+                        arg: raw.to_string(),
+                        reason: "base_addr must be a decimal or 0x-hexadecimal unsigned integer"
+                            .into(),
+                    }
+                    .to_error_data()
+                })?)
+            }
+            _ => None,
+        };
         let info = self
             .manager
             .open_with_options(
@@ -708,6 +724,10 @@ impl RizinServer {
                     new_session: p.new_session.unwrap_or(false),
                     reuse: p.reuse.unwrap_or(false),
                     client_id: p.client_id,
+                    arch: p.arch,
+                    bits: p.bits,
+                    base_addr,
+                    include_summary: p.include_summary.unwrap_or(false),
                 },
             )
             .await
@@ -754,16 +774,39 @@ impl RizinServer {
             }
         };
         let name = p.name.as_deref().unwrap_or("sample.bin");
+        let has_raw_arch = p.arch.as_deref().is_some_and(|a| !a.trim().is_empty());
+        let analysis = p.analysis.unwrap_or(if has_raw_arch {
+            AnalysisLevel::None
+        } else {
+            AnalysisLevel::default()
+        });
+        let base_addr = match p.base_addr.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(parse_address_u64(raw).ok_or_else(|| {
+                    RizinError::InvalidArgument {
+                        arg: raw.to_string(),
+                        reason: "base_addr must be a decimal or 0x-hexadecimal unsigned integer"
+                            .into(),
+                    }
+                    .to_error_data()
+                })?)
+            }
+            _ => None,
+        };
         let info = self
             .manager
             .open_bytes_with_options(
                 &bytes,
                 name,
                 OpenOptions {
-                    analysis: p.analysis.unwrap_or_default(),
+                    analysis,
                     write: p.write.unwrap_or(false),
                     new_session: p.new_session.unwrap_or(false),
                     client_id: p.client_id,
+                    arch: p.arch,
+                    bits: p.bits,
+                    base_addr,
+                    include_summary: p.include_summary.unwrap_or(false),
                     ..Default::default()
                 },
             )
@@ -999,6 +1042,108 @@ impl RizinServer {
         self.ensure_raw()?;
         let value = self.manager.cmdj(&p.command).await.mcp()?;
         Ok(self.json_result(value))
+    }
+
+    /// Run a batch of raw Rizin commands sequentially in one call.
+    #[tool(
+        description = "Execute 1 to 50 raw Rizin commands sequentially in a single call. \
+        Supports `stop_on_error` and `format` (`text` or `json`). Disabled under --no-raw.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn command_batch(
+        &self,
+        Parameters(p): Parameters<CommandBatchParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.ensure_raw()?;
+        if p.commands.is_empty() || p.commands.len() > 50 {
+            return Err(RizinError::InvalidArgument {
+                arg: format!("{} commands", p.commands.len()),
+                reason: "command_batch requires 1 to 50 commands".into(),
+            }
+            .to_error_data());
+        }
+        let stop_on_error = p.stop_on_error.unwrap_or(false);
+        let fmt = p.format.unwrap_or(self.manager.config().default_format);
+        let mut results = Vec::with_capacity(p.commands.len());
+        let mut ok_count = 0usize;
+        let mut fail_count = 0usize;
+        let mut text_sections = Vec::new();
+        let total = p.commands.len();
+
+        for (idx, cmd) in p.commands.iter().enumerate() {
+            match self.manager.exec(cmd).await {
+                Ok(out) => {
+                    let legacy_fail = out.status == CmdStatus::Unknown
+                        && out.output.trim().is_empty()
+                        && out.messages.iter().any(|m| m.starts_with("ERROR"));
+                    let ok = !out.status.is_failure() && !legacy_fail;
+                    if ok {
+                        ok_count += 1;
+                    } else {
+                        fail_count += 1;
+                    }
+                    let mut entry = json!({
+                        "command": cmd,
+                        "ok": ok,
+                        "output": out.output,
+                        "status": out.status,
+                    });
+                    if !out.messages.is_empty() {
+                        entry["messages"] = json!(out.messages);
+                    }
+                    if fmt == OutputFormat::Text {
+                        let mut block = format!("=== [{}/{}] {cmd} ===", idx + 1, total);
+                        if !out.output.trim().is_empty() {
+                            block.push('\n');
+                            block.push_str(out.output.trim_end());
+                        }
+                        if !ok {
+                            block.push_str(&format!("\n[ERROR] {}", out.detail()));
+                        }
+                        text_sections.push(block);
+                    }
+                    results.push(entry);
+                    if !ok && stop_on_error {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    fail_count += 1;
+                    let msg = e.to_string();
+                    results.push(json!({
+                        "command": cmd,
+                        "ok": false,
+                        "error": msg,
+                    }));
+                    if fmt == OutputFormat::Text {
+                        text_sections.push(format!(
+                            "=== [{}/{}] {cmd} ===\n[ERROR] {msg}",
+                            idx + 1,
+                            total
+                        ));
+                    }
+                    if stop_on_error {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let summary = json!({
+            "total": results.len(),
+            "succeeded": ok_count,
+            "failed": fail_count,
+            "results": results,
+        });
+        if fmt == OutputFormat::Text {
+            return Ok(self.text_result_meta(text_sections.join("\n"), summary));
+        }
+        Ok(self.json_result(summary))
     }
 
     // --- Binary information ----------------------------------------------
@@ -1582,12 +1727,203 @@ impl RizinServer {
             .to_error_data());
         }
         let include_prefix = p.include_line_prefix.unwrap_or(false);
+        let include_callees = p.include_callees.unwrap_or(false);
+        let (code, meta) = self
+            .decompile_one(
+                &suffix,
+                &which,
+                start_line,
+                end_line,
+                include_prefix,
+                include_callees,
+            )
+            .await?;
+        Ok(self.text_result_meta(code, meta))
+    }
+
+    /// Decompile 1 to 8 functions in a single call with per-function line caps.
+    #[tool(
+        description = "Decompile 1 to 8 functions in one call with per-function line caps \
+        (`max_lines_per_func`, default 150), `[L:n][0xaddr]| ` line prefixes, and optional \
+        callee lists (`afxj`). Supports `format` (`text` or `json`).",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn decompile_batch(
+        &self,
+        Parameters(p): Parameters<DecompileBatchParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if p.addresses.is_empty() || p.addresses.len() > 8 {
+            return Err(RizinError::InvalidArgument {
+                arg: format!("{} addresses", p.addresses.len()),
+                reason: "decompile_batch requires 1 to 8 addresses".into(),
+            }
+            .to_error_data());
+        }
+        let which = p.decompiler.as_deref().unwrap_or("auto").to_lowercase();
+        let max_lines =
+            usize::try_from(p.max_lines_per_func.unwrap_or(150).clamp(10, 1000)).unwrap_or(150);
+        let include_callees = p.include_callees.unwrap_or(true);
+        let include_prefix = p.include_line_prefix.unwrap_or(true);
+        let fmt = p.format.unwrap_or(self.manager.config().default_format);
+
+        let mut results = Vec::with_capacity(p.addresses.len());
+        let mut ok_count = 0usize;
+        let mut fail_count = 0usize;
+        let mut text_blocks = Vec::new();
+        let total = p.addresses.len();
+
+        for (idx, addr) in p.addresses.iter().enumerate() {
+            let suffix = match at_suffix(&Some(addr.clone())).mcp() {
+                Ok(s) => s,
+                Err(e) => {
+                    fail_count += 1;
+                    let msg = e.message.to_string();
+                    results.push(json!({ "address": addr, "ok": false, "error": msg }));
+                    if fmt == OutputFormat::Text {
+                        text_blocks.push(format!(
+                            "=== [{}/{}] {addr} ===\n[ERROR] {msg}",
+                            idx + 1,
+                            total
+                        ));
+                    }
+                    continue;
+                }
+            };
+            match self
+                .decompile_one(
+                    &suffix,
+                    &which,
+                    Some(1),
+                    Some(max_lines),
+                    include_prefix,
+                    include_callees,
+                )
+                .await
+            {
+                Ok((code, mut meta)) => {
+                    ok_count += 1;
+                    if let Some(obj) = meta.as_object_mut() {
+                        obj.insert("address".into(), json!(addr));
+                        obj.insert("ok".into(), json!(true));
+                        obj.insert("code".into(), json!(code));
+                    }
+                    if fmt == OutputFormat::Text {
+                        let engine = meta
+                            .get("decompiler")
+                            .and_then(Value::as_str)
+                            .unwrap_or("auto");
+                        let mut hdr = format!("=== [{}/{}] {addr} ({engine}) ===", idx + 1, total);
+                        if let Some(callees) = meta.get("callees").and_then(Value::as_array)
+                            && !callees.is_empty()
+                        {
+                            let names: Vec<String> = callees
+                                .iter()
+                                .filter_map(|c| {
+                                    let a = c.get("addr")?.as_str()?;
+                                    let n = c.get("name").and_then(Value::as_str).unwrap_or("");
+                                    Some(if n.is_empty() {
+                                        a.to_string()
+                                    } else {
+                                        format!("{n}@{a}")
+                                    })
+                                })
+                                .collect();
+                            if !names.is_empty() {
+                                hdr.push_str(&format!("\n// callees: {}", names.join(", ")));
+                            }
+                        }
+                        hdr.push('\n');
+                        hdr.push_str(&code);
+                        text_blocks.push(hdr);
+                    }
+                    results.push(meta);
+                }
+                Err(e) => {
+                    fail_count += 1;
+                    let msg = e.message.to_string();
+                    results.push(json!({ "address": addr, "ok": false, "error": msg }));
+                    if fmt == OutputFormat::Text {
+                        text_blocks.push(format!(
+                            "=== [{}/{}] {addr} ===\n[ERROR] {msg}",
+                            idx + 1,
+                            total
+                        ));
+                    }
+                }
+            }
+        }
+
+        let summary = json!({
+            "count": results.len(),
+            "decompiled_count": ok_count,
+            "failed_count": fail_count,
+            "results": results,
+        });
+        if fmt == OutputFormat::Text {
+            let header = format!("// decompile_batch ({ok_count}/{total} ok)");
+            let mut body = header;
+            if !text_blocks.is_empty() {
+                body.push('\n');
+                body.push_str(&text_blocks.join("\n"));
+            }
+            return Ok(self.text_result_meta(body, summary));
+        }
+        Ok(self.json_result(summary))
+    }
+
+    async fn collect_callees(&self, suffix: &str) -> Vec<Value> {
+        let Ok(Value::Array(xrefs)) = self
+            .cmdj_optional(&format!("afxj{suffix}"), json!([]))
+            .await
+        else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut addrs = Vec::new();
+        for xr in xrefs {
+            let is_call = xr
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("CALL"));
+            if !is_call {
+                continue;
+            }
+            if let Some(to) = xr.get("to").and_then(Value::as_u64)
+                && seen.insert(to)
+            {
+                addrs.push(to);
+                if addrs.len() >= 30 {
+                    break;
+                }
+            }
+        }
+        let mut callees = Vec::with_capacity(addrs.len());
+        for a in addrs {
+            let name = self.name_at(a).await;
+            let mut item = json!({ "addr": format!("0x{a:x}") });
+            if !name.is_empty() && name != format!("0x{a:x}") {
+                item["name"] = json!(name);
+            }
+            callees.push(item);
+        }
+        callees
+    }
+
+    async fn decompile_one(
+        &self,
+        suffix: &str,
+        which: &str,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+        include_prefix: bool,
+        include_callees: bool,
+    ) -> Result<(String, Value), ErrorData> {
         let want_slice = start_line.is_some() || end_line.is_some();
 
         // When `[L:n][0xaddr]| ` prefixes are requested and rz-ghidra is an
         // eligible engine, prefer annotated `pdgj` (byte-offset -> line mapping)
         // or `pdgo` (line-offset prefix) before falling back to plain decompile.
-        if include_prefix && matches!(which.as_str(), "auto" | "ghidra") {
+        if include_prefix && matches!(which, "auto" | "ghidra") {
             let pdgj_cmd = format!("pdgj{suffix}");
             if let Ok(out) = self.manager.exec(&pdgj_cmd).await
                 && let Ok(checked) = crate::backend::check(&pdgj_cmd, out)
@@ -1600,6 +1936,7 @@ impl RizinServer {
                     .and_then(Value::as_array)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
+                let (_, warnings) = strip_rz_ghidra_warnings(code);
                 let (rendered, total, rs, re) =
                     format_decompile_annotated(code, anns, start_line, end_line, true);
                 let mut meta = json!({
@@ -1613,15 +1950,25 @@ impl RizinServer {
                 if re < total {
                     meta["truncated"] = json!(true);
                 }
-                return Ok(self.text_result_meta(rendered, meta));
+                if !warnings.is_empty() {
+                    meta["warnings"] = json!(warnings);
+                }
+                if include_callees {
+                    let callees = self.collect_callees(suffix).await;
+                    if !callees.is_empty() {
+                        meta["callees"] = json!(callees);
+                    }
+                }
+                return Ok((rendered, meta));
             }
             let pdgo_cmd = format!("pdgo{suffix}");
             if let Ok(out) = self.manager.exec(&pdgo_cmd).await
                 && let Ok(checked) = crate::backend::check(&pdgo_cmd, out)
                 && !checked.output.trim().is_empty()
             {
+                let (clean_pdgo, warnings) = strip_rz_ghidra_warnings(&checked.output);
                 let (rendered, total, rs, re) =
-                    format_decompile_lines(&checked.output, start_line, end_line, true);
+                    format_decompile_lines(&clean_pdgo, start_line, end_line, true);
                 let mut meta = json!({
                     "decompiler": "ghidra",
                     "skipped": {},
@@ -1633,11 +1980,21 @@ impl RizinServer {
                 if re < total {
                     meta["truncated"] = json!(true);
                 }
-                return Ok(self.text_result_meta(rendered, meta));
+                if !warnings.is_empty() {
+                    meta["warnings"] = json!(warnings);
+                }
+                if include_callees {
+                    let callees = self.collect_callees(suffix).await;
+                    if !callees.is_empty() {
+                        meta["callees"] = json!(callees);
+                    }
+                }
+                return Ok((rendered, meta));
             }
         }
 
-        let (engine, text, skipped) = self.decompile_text(&suffix, &which).await?;
+        let (engine, raw_text, skipped) = self.decompile_text(suffix, which).await?;
+        let (text, warnings) = strip_rz_ghidra_warnings(&raw_text);
         if include_prefix || want_slice {
             let (rendered, total, rs, re) =
                 format_decompile_lines(&text, start_line, end_line, include_prefix);
@@ -1652,9 +2009,28 @@ impl RizinServer {
             if re < total {
                 meta["truncated"] = json!(true);
             }
-            return Ok(self.text_result_meta(rendered, meta));
+            if !warnings.is_empty() {
+                meta["warnings"] = json!(warnings);
+            }
+            if include_callees {
+                let callees = self.collect_callees(suffix).await;
+                if !callees.is_empty() {
+                    meta["callees"] = json!(callees);
+                }
+            }
+            return Ok((rendered, meta));
         }
-        Ok(self.text_result_meta(text, json!({ "decompiler": engine, "skipped": skipped })))
+        let mut meta = json!({ "decompiler": engine, "skipped": skipped });
+        if !warnings.is_empty() {
+            meta["warnings"] = json!(warnings);
+        }
+        if include_callees {
+            let callees = self.collect_callees(suffix).await;
+            if !callees.is_empty() {
+                meta["callees"] = json!(callees);
+            }
+        }
+        Ok((text, meta))
     }
 
     /// Report which decompiler engines are available (`Lcj`).
@@ -2064,6 +2440,231 @@ impl RizinServer {
         let sig = quote_arg(&p.signature).mcp()?;
         self.cmd_strict(&format!("afs {sig} @ {addr}")).await?;
         Ok(self.json_result(self.manager.cmdj(&format!("afsj @ {addr}")).await.mcp()?))
+    }
+
+    /// Apply bulk annotations (renames, comments, variable renames, signatures,
+    /// collision-safe flags, or a `.rz` script) in one call.
+    #[tool(
+        description = "Apply multiple renames (afn), comments (CCu base64:), variable renames \
+        (afvn), signatures (afs), collision-safe flags (f+), or a `.rz` script in a single call, \
+        optionally saving the bound `.rzdb` project (`save: true`). Requires --allow-write.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn annotate_batch(
+        &self,
+        Parameters(p): Parameters<AnnotateBatchParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.ensure_annotate().await?;
+        let mut cmds: Vec<String> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+
+        for item in &p.renames {
+            match (validate_location(&item.address), quote_arg(&item.name)) {
+                (Ok(addr), Ok(name)) => cmds.push(format!("afn {name} @ {addr}")),
+                (Err(e), _) | (_, Err(e)) => {
+                    errors.push(format!("rename({} -> {}): {e}", item.address, item.name));
+                }
+            }
+        }
+
+        for item in &p.comments {
+            let text = item.text.replace(['\r', '\n'], " ");
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match validate_location(&item.address) {
+                Ok(addr) => {
+                    let b64 = BASE64.encode(trimmed.as_bytes());
+                    cmds.push(format!("CCu base64:{b64} @ {addr}"));
+                }
+                Err(e) => errors.push(format!("comment({}): {e}", item.address)),
+            }
+        }
+
+        for item in &p.var_renames {
+            match (
+                validate_location(&item.address),
+                quote_arg(&item.new_name),
+                quote_arg(&item.old_name),
+            ) {
+                (Ok(addr), Ok(new_n), Ok(old_n)) => {
+                    cmds.push(format!("afvn {new_n} {old_n} @ {addr}"));
+                }
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                    errors.push(format!(
+                        "var_rename({}: {} -> {}): {e}",
+                        item.address, item.old_name, item.new_name
+                    ));
+                }
+            }
+        }
+
+        for item in &p.signatures {
+            let cleaned = item
+                .signature
+                .replace(['\r', '\n'], " ")
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .to_string();
+            if cleaned.is_empty() {
+                continue;
+            }
+            match (validate_location(&item.address), quote_arg(&cleaned)) {
+                (Ok(addr), Ok(sig)) => cmds.push(format!("afs {sig} @ {addr}")),
+                (Err(e), _) | (_, Err(e)) => {
+                    errors.push(format!("signature({}): {e}", item.address));
+                }
+            }
+        }
+
+        for item in &p.flags {
+            let size = item.size.unwrap_or(1).max(1);
+            match (
+                validate_location(&item.address),
+                validate_flag_name(&item.name),
+            ) {
+                (Ok(addr), Ok(name)) => cmds.push(format!("f+ {name} {size} @ {addr}")),
+                (Err(e), _) | (_, Err(e)) => {
+                    errors.push(format!("flag({} @ {}): {e}", item.name, item.address));
+                }
+            }
+        }
+
+        if let Some(raw_script) = p.rz_script_path.as_deref()
+            && !raw_script.trim().is_empty()
+        {
+            validate_contained_path(raw_script, &self.manager.config().allowed_roots).mcp()?;
+            validate_script_extension(raw_script).mcp()?;
+            let meta = std::fs::metadata(raw_script).map_err(|e| {
+                RizinError::FileNotFound(format!("{raw_script}: {e}")).to_error_data()
+            })?;
+            if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+                return Err(RizinError::InvalidArgument {
+                    arg: raw_script.to_string(),
+                    reason: "rz_script_path must be a regular file <= 2 MiB".into(),
+                }
+                .to_error_data());
+            }
+            let content = std::fs::read_to_string(raw_script).map_err(|e| {
+                RizinError::Io(format!("cannot read {raw_script}: {e}")).to_error_data()
+            })?;
+            let allow_raw = self.manager.config().allow_raw;
+            for line in content.lines() {
+                let s = line.trim();
+                if s.is_empty() || s.starts_with('#') {
+                    continue;
+                }
+                let head = s.split_whitespace().next().unwrap_or("");
+                if matches!(head, "Ps" | "Po" | "q" | "q!" | "quit") {
+                    continue;
+                }
+                if !allow_raw {
+                    let allowed_head = matches!(
+                        head,
+                        "afn"
+                            | "afvn"
+                            | "afs"
+                            | "CC"
+                            | "CCu"
+                            | "CC-"
+                            | "f"
+                            | "f+"
+                            | "f-"
+                            | "fs"
+                            | "s"
+                            | "af"
+                            | "td"
+                            | "tl"
+                    );
+                    let has_meta = s.contains('!')
+                        || s.contains("$(")
+                        || s.contains('`')
+                        || s.contains(';')
+                        || s.contains('|')
+                        || s.contains('>')
+                        || s.contains('<');
+                    if !allowed_head || has_meta {
+                        errors.push(format!("script line blocked under --no-raw: {s}"));
+                        continue;
+                    }
+                }
+                cmds.push(s.to_string());
+            }
+        }
+
+        let mut applied = 0usize;
+        for cmd in &cmds {
+            match self.manager.exec(cmd).await {
+                Ok(out) => match crate::backend::check(cmd, out) {
+                    Ok(_) => {
+                        self.manager.record(cmd.clone()).await;
+                        applied += 1;
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let lower = msg.to_ascii_lowercase();
+                        if cmd.starts_with("afn ")
+                            && (lower.contains("already exists") || lower.contains("same name"))
+                        {
+                            warnings.push(format!("{cmd}: {msg}"));
+                        } else {
+                            errors.push(format!("{cmd}: {msg}"));
+                        }
+                    }
+                },
+                Err(e) => errors.push(format!("{cmd}: {e}")),
+            }
+        }
+
+        let mut saved = false;
+        let mut saved_project: Option<String> = None;
+        let mut rzdb_size_bytes: Option<u64> = None;
+        if p.save.unwrap_or(false) {
+            match self.manager.project_path_for(None).await.mcp()? {
+                Some(proj) => {
+                    let quoted = self.check_file_arg(&proj)?;
+                    validate_project_extension(&proj).mcp()?;
+                    let ps_cmd = format!("Ps {quoted}");
+                    let out = self.manager.exec(&ps_cmd).await.mcp()?;
+                    crate::backend::check(&ps_cmd, out).mcp()?;
+                    saved = true;
+                    rzdb_size_bytes = std::fs::metadata(&proj).ok().map(|m| m.len());
+                    saved_project = Some(proj);
+                }
+                None => {
+                    errors.push(
+                        "save=true requested, but no .rzdb project is bound to this session".into(),
+                    );
+                }
+            }
+        }
+
+        let mut resp = json!({
+            "applied": applied,
+            "failed": errors.len(),
+            "saved": saved,
+        });
+        if let Some(proj) = saved_project {
+            resp["saved_project"] = json!(proj);
+        }
+        if let Some(sz) = rzdb_size_bytes {
+            resp["rzdb_size_bytes"] = json!(sz);
+        }
+        if !warnings.is_empty() {
+            resp["warnings"] = json!(warnings.into_iter().take(25).collect::<Vec<_>>());
+        }
+        if !errors.is_empty() {
+            resp["errors"] = json!(errors.into_iter().take(25).collect::<Vec<_>>());
+        }
+        Ok(self.json_result(resp))
     }
 
     // --- Persistence -----------------------------------------------------

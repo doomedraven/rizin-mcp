@@ -78,14 +78,37 @@ impl RizinCore {
         startup_timeout: Duration,
         cmd_timeout: Duration,
     ) -> Result<Self, RizinError> {
+        Self::open_with_options(path, write, None, None, None, startup_timeout, cmd_timeout).await
+    }
+
+    /// Create a core with optional raw architecture, bitness, and base/load
+    /// address overrides (for raw shellcode or rebased binaries).
+    ///
+    /// # Errors
+    /// Returns an error if the core cannot be allocated, the target fails to
+    /// open, or readiness is not reached within `startup_timeout`.
+    pub async fn open_with_options(
+        path: Option<&str>,
+        write: bool,
+        arch: Option<&str>,
+        bits: Option<u32>,
+        base_addr: Option<u64>,
+        startup_timeout: Duration,
+        cmd_timeout: Duration,
+    ) -> Result<Self, RizinError> {
         let (tx, rx) = mpsc::unbounded_channel::<Job>();
         let (ready_tx, ready_rx) = oneshot::channel::<Result<(), RizinError>>();
         let (done_tx, done_rx) = std_mpsc::channel::<()>();
         let path_owned = path.map(str::to_string);
+        let arch_owned = arch.map(str::to_string);
 
         std::thread::Builder::new()
             .name("rizin-core".into())
-            .spawn(move || worker_loop(path_owned, write, ready_tx, rx, done_tx))
+            .spawn(move || {
+                worker_loop(
+                    path_owned, write, arch_owned, bits, base_addr, ready_tx, rx, done_tx,
+                )
+            })
             .map_err(|e| RizinError::Io(format!("failed to spawn worker thread: {e}")))?;
 
         match tokio::time::timeout(startup_timeout, ready_rx).await {
@@ -201,9 +224,13 @@ impl Drop for RizinCore {
 }
 
 /// Worker thread: own the core for its entire lifetime, service commands.
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
     path: Option<String>,
     write: bool,
+    arch: Option<String>,
+    bits: Option<u32>,
+    base_addr: Option<u64>,
     ready_tx: oneshot::Sender<Result<(), RizinError>>,
     mut rx: mpsc::UnboundedReceiver<Job>,
     done_tx: std_mpsc::Sender<()>,
@@ -219,12 +246,37 @@ fn worker_loop(
         }
     };
     core.configure();
+    if let Some(ref a) = arch {
+        let _ = core.cmd0(&format!("e asm.arch={a}"));
+    }
+    if let Some(b) = bits {
+        let _ = core.cmd0(&format!("e asm.bits={b}"));
+    }
+    if let Some(addr) = base_addr
+        && arch.is_none()
+    {
+        let _ = core.cmd0(&format!("e bin.baddr=0x{addr:x}"));
+    }
 
+    let loadaddr = if arch.is_some() {
+        base_addr.unwrap_or(0)
+    } else {
+        0
+    };
     if let Some(path) = path
-        && let Err(e) = core.file_open_load(&path, write)
+        && let Err(e) = core.file_open_load(&path, loadaddr, write)
     {
         let _ = ready_tx.send(Err(e));
         return;
+    }
+    if let Some(ref a) = arch {
+        let _ = core.cmd0(&format!("e asm.arch={a}"));
+    }
+    if let Some(b) = bits {
+        let _ = core.cmd0(&format!("e asm.bits={b}"));
+    }
+    if let Some(addr) = base_addr {
+        let _ = core.cmd0(&format!("s 0x{addr:x}"));
     }
 
     if ready_tx.send(Ok(())).is_err() {

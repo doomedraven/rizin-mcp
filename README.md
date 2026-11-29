@@ -80,11 +80,13 @@ produces the full listing, which the server then slices.
 **Session**
 - `open_file` — open a binary/file or Rizin URI (`malloc://`, `hex://`, …) and run
   analysis; `-` opens a session with no file; pass `project` to load/bind a
-  `.rzdb` project, `new_session: true` for concurrent sessions (`pipe` backend),
-  or `reuse: true` to attach a refcounted lease; returns `session_id` and
-  `lease_id`
+  `.rzdb` project, `arch`/`bits`/`base_addr` for raw shellcode or rebased blobs,
+  `include_summary: true` for a compact triage card, `new_session: true` for
+  concurrent sessions (`pipe` backend), or `reuse: true` to attach a refcounted
+  lease; returns `session_id` and `lease_id`
 - `open_data` — open a file sent as base64 (or hex) data, e.g. a sample attached
-  in the chat; it lives in a private temporary file deleted with the session
+  in the chat (supports `arch`/`bits`/`base_addr` and `include_summary`); it lives
+  in a private temporary file deleted with the session
 - `list_sessions` — list all open sessions, bound projects, and lease counts
 - `close_file` — close a session or release a single `lease_id` (optionally
   with `save: true` to persist its bound `.rzdb` project, or `force: true`)
@@ -96,7 +98,7 @@ produces the full listing, which the server then slices.
   session. On the `pipe` backend, MCP request cancellation sends `SIGINT` first
   so Rizin 0.10 can abort a slow command without tearing down the session
   (escalating to `SIGKILL` after a short grace window if unresponsive).
-- `command`, `command_json` — raw Rizin passthrough (see *Security* below)
+- `command`, `command_json`, `command_batch` — raw Rizin passthrough (see *Security* below)
 
 **Binary information**
 - `binary_info`, `entrypoints`, `sections`, `segments`, `relocations`
@@ -113,9 +115,11 @@ produces the full listing, which the server then slices.
 
 **Disassembly & decompilation**
 - `disassemble`, `disassemble_function`
-- `decompile` — pseudo-C via rz-ghidra (`pdg`) or jsdec (`pdd`) when installed,
-  else built-in pseudo-disassembly; the engine used is reported in
-  `structuredContent`. `decompilers` reports which engines are available.
+- `decompile`, `decompile_batch` — pseudo-C via rz-ghidra (`pdg`) or jsdec
+  (`pdd`) when installed, else built-in pseudo-disassembly; supports line
+  pagination, `[L:n][0xaddr]| ` prefixes, callee summaries (`afxj`), and
+  batching up to 8 functions per call. `decompilers` reports which engines are
+  available.
 - `hexdump`, `read_bytes` (hex or base64), `instruction_analysis`
 
 **Function signatures & FLIRT**
@@ -149,9 +153,11 @@ produces the full listing, which the server then slices.
 
 **Annotating** (needs `--allow-write`; changes the analysis, not the file)
 - `rename_function`, `rename_variable`, `set_comment` / `remove_comment`,
-  `set_flag` / `remove_flag`, `set_function_signature` — record what was
-  understood so later disassembly and decompilation show it. Each returns
-  the state Rizin stored, and fails when Rizin only logs an error.
+  `set_flag` / `remove_flag`, `set_function_signature`, `annotate_batch` —
+  record what was understood so later disassembly and decompilation show it
+  (`annotate_batch` applies multiple edits or a `.rz` script and can flush the
+  bound `.rzdb` project in one call). Each single-edit tool returns the state
+  Rizin stored, and fails when Rizin only logs an error.
 
 **Keeping the work**
 - `export_annotations` — the renames, comments, flags, signatures and byte

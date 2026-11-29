@@ -227,7 +227,7 @@ impl Core {
     /// [`RizinError::InvalidArgument`] for an interior NUL, and
     /// [`RizinError::OpenFailed`], with what Rizin logged, if Rizin cannot open
     /// the target.
-    pub fn file_open_load(&self, path: &str, write: bool) -> Result<(), RizinError> {
+    pub fn file_open_load(&self, path: &str, loadaddr: u64, write: bool) -> Result<(), RizinError> {
         let c = CString::new(path).map_err(|_| RizinError::InvalidArgument {
             arg: path.to_string(),
             reason: "path contains an interior NUL byte".into(),
@@ -239,7 +239,7 @@ impl Core {
         };
         let _g = lock();
         let (ok, messages) = with_log_capture(|| unsafe {
-            rz_core_file_open_load(self.ptr, c.as_ptr(), 0, perms, write)
+            rz_core_file_open_load(self.ptr, c.as_ptr(), loadaddr, perms, write)
         });
         if ok {
             Ok(())

@@ -46,6 +46,22 @@ pub struct OpenFileParams {
     /// `list_sessions`).
     #[serde(default)]
     pub client_id: Option<String>,
+    /// Optional Rizin architecture override for raw shellcode / flat blobs
+    /// (e.g. `x86`, `arm`, `mips`, `riscv`).
+    #[serde(default)]
+    pub arch: Option<String>,
+    /// Optional bitness override (`8`, `16`, `32`, or `64`).
+    #[serde(default)]
+    pub bits: Option<u32>,
+    /// Optional base/load address (hex like `0x10000000` or decimal). Maps raw
+    /// blobs at this virtual address (`-m`) when `arch` is set, or rebases
+    /// structured binaries (`-B`).
+    #[serde(default)]
+    pub base_addr: Option<String>,
+    /// Include a compact triage summary card (`counts`, `sections`,
+    /// `suspicious_imports`, `top_functions`) in the open response.
+    #[serde(default)]
+    pub include_summary: Option<bool>,
 }
 
 /// Paging of a listing.
@@ -87,6 +103,19 @@ pub struct OpenDataParams {
     /// Optional caller label recorded with the acquired lease.
     #[serde(default)]
     pub client_id: Option<String>,
+    /// Optional Rizin architecture override for raw shellcode / flat blobs
+    /// (e.g. `x86`, `arm`, `mips`).
+    #[serde(default)]
+    pub arch: Option<String>,
+    /// Optional bitness override (`8`, `16`, `32`, or `64`).
+    #[serde(default)]
+    pub bits: Option<u32>,
+    /// Optional base/load address (hex like `0x10000000` or decimal).
+    #[serde(default)]
+    pub base_addr: Option<String>,
+    /// Include a compact triage summary card in the open response.
+    #[serde(default)]
+    pub include_summary: Option<bool>,
 }
 
 /// Parameters for `close_file`.
@@ -535,6 +564,125 @@ pub struct DecompileParams {
     /// Defaults to `false`.
     #[serde(default)]
     pub include_line_prefix: Option<bool>,
+    /// Include a list of unique call targets (`afxj`) in `structuredContent`.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub include_callees: Option<bool>,
+}
+
+/// Parameters for `decompile_batch`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecompileBatchParams {
+    /// 1 to 8 function locations (hex addresses or flag/symbol names) to
+    /// decompile in one call.
+    pub addresses: Vec<String>,
+    /// Decompiler engine: `auto` (default), `ghidra`, `jsdec`, or `pseudo`.
+    #[serde(default)]
+    pub decompiler: Option<String>,
+    /// Maximum lines kept per function (default 150, range 10..=1000).
+    #[serde(default)]
+    pub max_lines_per_func: Option<u64>,
+    /// Include unique call targets (`afxj`) per function (default `true`).
+    #[serde(default)]
+    pub include_callees: Option<bool>,
+    /// Prefix each decompiled line with `[L:<n>][0x<addr>]| ` (default `true`).
+    #[serde(default)]
+    pub include_line_prefix: Option<bool>,
+    /// Output representation: `text` (compact multi-function C dump) or `json`.
+    /// Defaults to the server's `--default-format`.
+    #[serde(default)]
+    pub format: Option<OutputFormat>,
+}
+
+/// One function rename entry for `annotate_batch`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AnnotateRename {
+    /// Function location (hex address or existing symbol/flag name).
+    pub address: String,
+    /// New function name.
+    pub name: String,
+}
+
+/// One comment entry for `annotate_batch`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AnnotateComment {
+    /// Target location (hex address or symbol/flag name).
+    pub address: String,
+    /// Comment text (encoded via `CCu base64:...` so any punctuation is safe).
+    pub text: String,
+}
+
+/// One local variable / parameter rename entry for `annotate_batch`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AnnotateVarRename {
+    /// Function location (hex address or symbol/flag name).
+    pub address: String,
+    /// Existing variable or argument name.
+    pub old_name: String,
+    /// New variable or argument name.
+    pub new_name: String,
+}
+
+/// One function signature entry for `annotate_batch`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AnnotateSignature {
+    /// Function location (hex address or symbol/flag name).
+    pub address: String,
+    /// C prototype, e.g. `int parse_header(const uint8_t *buf, size_t len)`.
+    pub signature: String,
+}
+
+/// One flag entry for `annotate_batch` (created collision-safely via `f+`).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AnnotateFlag {
+    /// Target location (hex address or symbol/flag name).
+    pub address: String,
+    /// Flag name.
+    pub name: String,
+    /// Optional flag size in bytes (default 1).
+    #[serde(default)]
+    pub size: Option<u64>,
+}
+
+/// Parameters for `annotate_batch`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct AnnotateBatchParams {
+    /// Function renames (`afn`).
+    #[serde(default)]
+    pub renames: Vec<AnnotateRename>,
+    /// Address comments (`CCu base64:...`).
+    #[serde(default)]
+    pub comments: Vec<AnnotateComment>,
+    /// Function variable/argument renames (`afvn <new> <old>`).
+    #[serde(default)]
+    pub var_renames: Vec<AnnotateVarRename>,
+    /// Function C signatures (`afs`).
+    #[serde(default)]
+    pub signatures: Vec<AnnotateSignature>,
+    /// Collision-safe flags (`f+`).
+    #[serde(default)]
+    pub flags: Vec<AnnotateFlag>,
+    /// Optional `.rz` script file to apply (confined to `--allowed-root` when
+    /// set; restricted to annotation commands under `--no-raw`).
+    #[serde(default)]
+    pub rz_script_path: Option<String>,
+    /// Flush the session's bound `.rzdb` project (`Ps`) after applying changes
+    /// (default `false`; requires a bound project path).
+    #[serde(default)]
+    pub save: Option<bool>,
+}
+
+/// Parameters for `command_batch`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CommandBatchParams {
+    /// 1 to 50 Rizin commands to execute sequentially in one call.
+    pub commands: Vec<String>,
+    /// Stop executing remaining commands on the first error (default `false`).
+    #[serde(default)]
+    pub stop_on_error: Option<bool>,
+    /// Output representation: `text` or `json` (defaults to `--default-format`).
+    #[serde(default)]
+    pub format: Option<OutputFormat>,
 }
 
 /// Parameters for `reference`.

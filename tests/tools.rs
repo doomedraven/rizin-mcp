@@ -1932,3 +1932,165 @@ async fn compact_text_format_and_decompile_pagination() {
         assert!(meta["total_lines"].as_u64().unwrap() >= 2, "{t:?}: {meta}");
     }
 }
+
+#[tokio::test]
+async fn shellcode_triage_and_batch_tools() {
+    let base = std::env::temp_dir().join(format!("rizin-mcp-pr6-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let proj = base.join("batch.rzdb");
+    let script_ok = base.join("notes.rz");
+    let script_bad_ext = base.join("notes.sh");
+    std::fs::write(&script_ok, "f+ mcp.from_script 4 @ 0x0\n!id\n").unwrap();
+    std::fs::write(&script_bad_ext, "f+ mcp.nope 4 @ 0x0\n").unwrap();
+
+    for t in transports() {
+        // 1. Raw shellcode open with arch/bits/base_addr on both Api and Pipe.
+        let s = Session::start(t, |c| {
+            c.allow_write = true;
+            c.allow_raw = true;
+        })
+        .await;
+        let sc = s
+            .ok(
+                "open_data",
+                json!({
+                    "data": "5589e5905dc3",
+                    "encoding": "hex",
+                    "name": "shellcode.bin",
+                    "arch": "x86",
+                    "bits": 32,
+                    "base_addr": "0x10000000"
+                }),
+            )
+            .await;
+        assert_eq!(sc["analysis"], "none", "{t:?}: {sc}");
+        let ops = s
+            .items("disassemble", json!({ "at": "0x10000000", "count": 4 }))
+            .await;
+        assert!(!ops.is_empty(), "{t:?}: {ops:?}");
+        assert_eq!(
+            ops[0]["offset"].as_u64(),
+            Some(0x1000_0000),
+            "{t:?}: {ops:?}"
+        );
+        assert_eq!(ops[0]["opcode"], "push ebp", "{t:?}: {ops:?}");
+
+        // 2. command_batch executes sequentially and returns structured + text results.
+        let cb = s
+            .ok(
+                "command_batch",
+                json!({ "commands": ["echo one", "echo two"], "format": "text" }),
+            )
+            .await;
+        assert_eq!(cb["succeeded"], 2, "{t:?}: {cb}");
+        assert_eq!(cb["failed"], 0, "{t:?}: {cb}");
+
+        // 3. open_file with include_summary + bound .rzdb project, decompile_batch, annotate_batch.
+        let opened = s
+            .ok(
+                "open_file",
+                json!({
+                    "path": target(),
+                    "project": proj.to_string_lossy(),
+                    "analysis": "basic",
+                    "include_summary": true
+                }),
+            )
+            .await;
+        let summary = &opened["summary"];
+        assert!(
+            summary["counts"]["sections"].as_u64().unwrap() > 0,
+            "{t:?}: {summary}"
+        );
+        assert!(
+            !summary["top_functions"].as_array().unwrap().is_empty(),
+            "{t:?}: {summary}"
+        );
+
+        let top_funcs = summary["top_functions"].as_array().unwrap();
+        let batch_addrs: Vec<String> = top_funcs
+            .iter()
+            .take(2)
+            .filter_map(|f| f["addr"].as_str().map(str::to_string))
+            .collect();
+        let db = s
+            .ok(
+                "decompile_batch",
+                json!({
+                    "addresses": batch_addrs,
+                    "decompiler": "pseudo",
+                    "max_lines_per_func": 20,
+                    "format": "text"
+                }),
+            )
+            .await;
+        assert_eq!(db["decompiled_count"], batch_addrs.len(), "{t:?}: {db}");
+
+        // Reject >8 addresses in decompile_batch.
+        let too_many: Vec<&str> = vec!["0x0"; 9];
+        assert!(
+            s.call("decompile_batch", json!({ "addresses": too_many }))
+                .await
+                .is_err()
+        );
+
+        // annotate_batch applies comments + flags + saves bound .rzdb.
+        let ann = s
+            .ok(
+                "annotate_batch",
+                json!({
+                    "comments": [{ "address": batch_addrs[0], "text": "batch; comment @ ok" }],
+                    "flags": [{ "address": batch_addrs[0], "name": "mcp.batch_flag", "size": 8 }],
+                    "save": true
+                }),
+            )
+            .await;
+        assert_eq!(ann["applied"], 2, "{t:?}: {ann}");
+        assert_eq!(ann["saved"], true, "{t:?}: {ann}");
+        assert!(ann["rzdb_size_bytes"].as_u64().unwrap() > 0, "{t:?}: {ann}");
+
+        // Non-`.rz` script path is rejected.
+        let bad_sc = s
+            .call(
+                "annotate_batch",
+                json!({ "rz_script_path": script_bad_ext.to_string_lossy() }),
+            )
+            .await
+            .expect_err("non-.rz script");
+        assert_eq!(bad_sc.code.0, -32602, "{t:?}: {bad_sc:?}");
+    }
+
+    // 4. Under --no-raw, command_batch is refused and shell lines in rz_script_path are blocked.
+    for t in transports() {
+        let locked = Session::start(t, |c| {
+            c.allow_raw = false;
+            c.allow_write = true;
+            c.allowed_roots = vec![base.clone()];
+        })
+        .await;
+        assert!(
+            locked
+                .call("command_batch", json!({ "commands": ["echo hi"] }))
+                .await
+                .is_err()
+        );
+        locked
+            .ok(
+                "open_file",
+                json!({ "path": "malloc://64", "analysis": "none" }),
+            )
+            .await;
+        let ann = locked
+            .ok(
+                "annotate_batch",
+                json!({ "rz_script_path": script_ok.to_string_lossy() }),
+            )
+            .await;
+        assert_eq!(ann["applied"], 1, "{t:?}: {ann}");
+        assert_eq!(ann["failed"], 1, "{t:?}: {ann}");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

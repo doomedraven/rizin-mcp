@@ -82,6 +82,17 @@ pub struct OpenOptions {
     pub reuse: bool,
     /// Optional caller label associated with the acquired lease.
     pub client_id: Option<String>,
+    /// Optional Rizin architecture override (`-a` / `e asm.arch=...`) for raw
+    /// shellcode or headerless blobs.
+    pub arch: Option<String>,
+    /// Optional bitness override (`8`, `16`, `32`, or `64`).
+    pub bits: Option<u32>,
+    /// Optional virtual base/load address (`-m` when `arch` is set, `-B`
+    /// otherwise).
+    pub base_addr: Option<u64>,
+    /// Build a compact binary triage summary (`counts`, `sections`,
+    /// `suspicious_imports`, `top_functions`) in [`OpenInfo::summary`].
+    pub include_summary: bool,
 }
 
 impl Default for OpenOptions {
@@ -93,6 +104,10 @@ impl Default for OpenOptions {
             new_session: false,
             reuse: false,
             client_id: None,
+            arch: None,
+            bits: None,
+            base_addr: None,
+            include_summary: false,
         }
     }
 }
@@ -183,6 +198,9 @@ struct ReuseKey {
     target: String,
     write: bool,
     project: Option<String>,
+    arch: Option<String>,
+    bits: Option<u32>,
+    base_addr: Option<u64>,
 }
 
 /// One managed session entry in the pool, with its own command mutex and
@@ -297,6 +315,10 @@ pub struct OpenInfo {
     /// file is open either way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub analysis_error: Option<String>,
+    /// Optional compact triage summary card (`counts`, `sections`,
+    /// `suspicious_imports`, `top_functions`) when `include_summary` is true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Value>,
 }
 
 /// A snapshot of a session's state.
@@ -612,6 +634,9 @@ impl SessionManager {
         path: &str,
         write: bool,
         project: &Option<String>,
+        arch: &Option<String>,
+        bits: Option<u32>,
+        base_addr: Option<u64>,
         is_temp: bool,
     ) -> Option<ReuseKey> {
         if is_temp {
@@ -633,6 +658,9 @@ impl SessionManager {
             target,
             write,
             project: proj,
+            arch: arch.clone(),
+            bits,
+            base_addr,
         })
     }
 
@@ -690,7 +718,24 @@ impl SessionManager {
             Some(p) if !p.trim().is_empty() => Some(self.validate_project_path(p)?),
             _ => None,
         };
-        let reuse_key = Self::reuse_key(path, opts.write, &project, data.is_some());
+        let arch = match opts.arch.as_deref() {
+            Some(a) if !a.trim().is_empty() => Some(crate::util::validate_arch(a)?),
+            _ => None,
+        };
+        let bits = match opts.bits {
+            Some(b) => Some(crate::util::validate_bits(b)?),
+            None => None,
+        };
+        let base_addr = opts.base_addr;
+        let reuse_key = Self::reuse_key(
+            path,
+            opts.write,
+            &project,
+            &arch,
+            bits,
+            base_addr,
+            data.is_some(),
+        );
         let client_label = opts
             .client_id
             .as_deref()
@@ -725,6 +770,11 @@ impl SessionManager {
                     let lease_count = slot.leases.len();
                     let sess = slot.session.as_ref().expect("checked above");
                     let info = sess.backend.cmdj("ij").await.unwrap_or(Value::Null);
+                    let summary = if opts.include_summary {
+                        Some(Self::collect_triage_summary(&sess.backend).await)
+                    } else {
+                        None
+                    };
                     return Ok(OpenInfo {
                         session_id: managed.id.clone(),
                         lease_id,
@@ -736,6 +786,7 @@ impl SessionManager {
                         analysis: sess.analysis,
                         info,
                         analysis_error: None,
+                        summary,
                     });
                 }
             }
@@ -785,8 +836,21 @@ impl SessionManager {
         // 3. Spawn backend, apply canonical agentic config + optional --rizinrc,
         // configure sigdb, load optional `.rzdb`, re-apply config after `Po`,
         // then run analysis.
-        let backend = self.spawn_backend(path, opts.write).await?;
+        let backend = self
+            .spawn_backend(path, opts.write, arch.as_deref(), bits, base_addr)
+            .await?;
         self.apply_agent_config(&backend).await?;
+        if let Some(ref a) = arch {
+            let cmd = format!("e asm.arch={a}");
+            check(&cmd, backend.exec(&cmd).await?)?;
+        }
+        if let Some(b) = bits {
+            let cmd = format!("e asm.bits={b}");
+            check(&cmd, backend.exec(&cmd).await?)?;
+        }
+        if let Some(addr) = base_addr {
+            let _ = backend.exec(&format!("s 0x{addr:x}")).await;
+        }
         if let Some(dir) = &self.config.sigdb_path {
             let cmd = format!("e flirt.sigdb.path={}", crate::util::quote_arg(dir)?);
             check(&cmd, backend.exec(&cmd).await?)?;
@@ -828,6 +892,11 @@ impl SessionManager {
             }
         }
         let info = backend.cmdj("ij").await.unwrap_or(Value::Null);
+        let summary = if opts.include_summary {
+            Some(Self::collect_triage_summary(&backend).await)
+        } else {
+            None
+        };
 
         let session_id = self.alloc_session_id();
         let lease_id = self.alloc_lease_id();
@@ -877,7 +946,21 @@ impl SessionManager {
             analysis: opts.analysis,
             info,
             analysis_error,
+            summary,
         })
+    }
+
+    async fn collect_triage_summary(backend: &Backend) -> Value {
+        let array_of = |v: Result<Value, RizinError>| match v {
+            Ok(Value::Array(a)) => a,
+            _ => Vec::new(),
+        };
+        let funcs = array_of(backend.cmdj("aflj").await);
+        let strings = array_of(backend.cmdj("izzj").await);
+        let imports = array_of(backend.cmdj("iij").await);
+        let exports = array_of(backend.cmdj("iEj").await);
+        let sections = array_of(backend.cmdj("iSj").await);
+        crate::util::build_triage_summary_from_json(&funcs, &strings, &imports, &exports, &sections)
     }
 
     /// Apply [`crate::config::AGENT_CONFIG_COMMANDS`] and any configured
@@ -899,14 +982,24 @@ impl SessionManager {
     }
 
     /// Construct the configured backend for `path`.
-    async fn spawn_backend(&self, path: &str, write: bool) -> Result<Backend, RizinError> {
+    async fn spawn_backend(
+        &self,
+        path: &str,
+        write: bool,
+        arch: Option<&str>,
+        bits: Option<u32>,
+        base_addr: Option<u64>,
+    ) -> Result<Backend, RizinError> {
         let target = (path != EMPTY_SESSION).then_some(path);
         match self.config.transport {
             #[cfg(feature = "api")]
             Transport::Api => Ok(Backend::Api(
-                RizinCore::open(
+                RizinCore::open_with_options(
                     target,
                     write,
+                    arch,
+                    bits,
+                    base_addr,
                     self.config.startup_timeout,
                     self.config.command_timeout,
                 )
@@ -924,6 +1017,18 @@ impl SessionManager {
                 let mut extra: Vec<String> = vec!["-e".to_string(), "bin.relocs=true".to_string()];
                 if write {
                     extra.push("-w".to_string());
+                }
+                if let Some(a) = arch {
+                    extra.push("-a".to_string());
+                    extra.push(a.to_string());
+                }
+                if let Some(b) = bits {
+                    extra.push("-b".to_string());
+                    extra.push(b.to_string());
+                }
+                if let Some(addr) = base_addr {
+                    extra.push(if arch.is_some() { "-m" } else { "-B" }.to_string());
+                    extra.push(format!("0x{addr:x}"));
                 }
                 Ok(Backend::Pipe(
                     RizinPipe::spawn(
