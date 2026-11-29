@@ -56,6 +56,7 @@ pub const AGENT_CONFIG_COMMANDS: &[&str] = &[
     "e search.maxhits=500",
     "e bin.relocs=true",
     "e bin.demangle=true",
+    "e prj.compress=true",
 ];
 
 /// Output representation for disassembly and hexdump tools.

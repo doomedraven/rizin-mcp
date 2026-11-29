@@ -25,11 +25,11 @@ use crate::params::*;
 use crate::session::{AnalysisLevel, OpenOptions, SessionManager};
 use crate::status::CmdStatus;
 use crate::util::{
-    CRYPTO_CONSTANT_PATTERNS, at_suffix, clamp_count, extract_io_map_ranges, filter_script_line,
-    format_decompile_annotated, format_decompile_lines, format_disasm_ops_text,
-    format_hexdump_text, format_search_memory_text, gadget_matches_exactly,
-    lookup_containing_function, parse_address_u64, parse_hex_bytes, parse_instructions,
-    parse_rop_query, quote_arg, scan_xor_single_byte, search_command_tree,
+    CRYPTO_CONSTANT_PATTERNS, at_suffix, check_decompile_cfg_guard, clamp_count,
+    contains_project_load, extract_io_map_ranges, filter_script_line, format_decompile_annotated,
+    format_decompile_lines, format_disasm_ops_text, format_hexdump_text, format_search_memory_text,
+    gadget_matches_exactly, lookup_containing_function, parse_address_u64, parse_hex_bytes,
+    parse_instructions, parse_rop_query, quote_arg, scan_xor_single_byte, search_command_tree,
     strip_rz_ghidra_warnings, to_hex, validate_algo, validate_contained_path, validate_flag_name,
     validate_location, validate_number, validate_project_extension, validate_script_extension,
     validate_type_name,
@@ -62,6 +62,17 @@ const DOCS_RESOURCES: &[(&str, &str, &str)] = &[
         crate::docs::SQL_SCHEMA_DOC,
     ),
 ];
+
+/// Internal request bundle for [`RizinServer::decompile_one`].
+struct DecompileRequest<'a> {
+    suffix: &'a str,
+    which: &'a str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    include_prefix: bool,
+    include_callees: bool,
+    force_decompile: bool,
+}
 
 /// Why the sigdb may be empty, and how to fill it.
 const SIGDB_HINT: &str = "The sigdb is empty: Rizin installs it only when built with \
@@ -1459,6 +1470,9 @@ impl RizinServer {
             && out.output.trim().is_empty()
             && out.messages.iter().any(|m| m.starts_with("ERROR"));
         if !out.status.is_failure() && !legacy_failure {
+            if contains_project_load(&p.command) {
+                let _ = self.manager.reapply_agent_config().await;
+            }
             // A command can succeed and still say something the caller needs,
             // e.g. `e` refusing a value with status OK.
             if out.messages.is_empty() {
@@ -1564,6 +1578,9 @@ impl RizinServer {
                     let ok = !out.status.is_failure() && !legacy_fail;
                     if ok {
                         ok_count += 1;
+                        if contains_project_load(cmd) {
+                            let _ = self.manager.reapply_agent_config().await;
+                        }
                     } else {
                         fail_count += 1;
                     }
@@ -2212,15 +2229,17 @@ impl RizinServer {
         }
         let include_prefix = p.include_line_prefix.unwrap_or(false);
         let include_callees = p.include_callees.unwrap_or(false);
+        let force_decompile = p.force_decompile.unwrap_or(false);
         let (code, meta) = self
-            .decompile_one(
-                &suffix,
-                &which,
+            .decompile_one(DecompileRequest {
+                suffix: &suffix,
+                which: &which,
                 start_line,
                 end_line,
                 include_prefix,
                 include_callees,
-            )
+                force_decompile,
+            })
             .await?;
         Ok(self.text_result_meta(code, meta))
     }
@@ -2248,6 +2267,7 @@ impl RizinServer {
             usize::try_from(p.max_lines_per_func.unwrap_or(150).clamp(10, 1000)).unwrap_or(150);
         let include_callees = p.include_callees.unwrap_or(true);
         let include_prefix = p.include_line_prefix.unwrap_or(true);
+        let force_decompile = p.force_decompile.unwrap_or(false);
         let fmt = p.format.unwrap_or(self.manager.config().default_format);
 
         let mut results = Vec::with_capacity(p.addresses.len());
@@ -2274,14 +2294,15 @@ impl RizinServer {
                 }
             };
             match self
-                .decompile_one(
-                    &suffix,
-                    &which,
-                    Some(1),
-                    Some(max_lines),
+                .decompile_one(DecompileRequest {
+                    suffix: &suffix,
+                    which: &which,
+                    start_line: Some(1),
+                    end_line: Some(max_lines),
                     include_prefix,
                     include_callees,
-                )
+                    force_decompile,
+                })
                 .await
             {
                 Ok((code, mut meta)) => {
@@ -2393,15 +2414,57 @@ impl RizinServer {
         callees
     }
 
-    async fn decompile_one(
+    async fn enforce_decompile_guard(
         &self,
         suffix: &str,
         which: &str,
-        start_line: Option<usize>,
-        end_line: Option<usize>,
-        include_prefix: bool,
-        include_callees: bool,
-    ) -> Result<(String, Value), ErrorData> {
+        force_decompile: bool,
+    ) -> Result<(), ErrorData> {
+        if force_decompile || !matches!(which, "auto" | "ghidra") {
+            return Ok(());
+        }
+        let Ok(Value::Array(arr)) = self
+            .cmdj_optional(&format!("afij{suffix}"), json!([]))
+            .await
+        else {
+            return Ok(());
+        };
+        let Some(f) = arr.first() else {
+            return Ok(());
+        };
+        let size = f.get("size").and_then(Value::as_u64).unwrap_or(0);
+        let realsz = f.get("realsz").and_then(Value::as_u64).unwrap_or(0);
+        let nbbs = f.get("nbbs").and_then(Value::as_u64).unwrap_or(0);
+        let edges = f.get("edges").and_then(Value::as_u64).unwrap_or(0);
+        let addr_lbl = f
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                f.get("offset")
+                    .and_then(Value::as_u64)
+                    .map(|o| format!("0x{o:x}"))
+            })
+            .unwrap_or_else(|| suffix.trim().to_string());
+        if let Some(msg) = check_decompile_cfg_guard(&addr_lbl, size, realsz, nbbs, edges) {
+            return Err(RizinError::NotPermitted(msg).to_error_data());
+        }
+        Ok(())
+    }
+
+    async fn decompile_one(&self, req: DecompileRequest<'_>) -> Result<(String, Value), ErrorData> {
+        let DecompileRequest {
+            suffix,
+            which,
+            start_line,
+            end_line,
+            include_prefix,
+            include_callees,
+            force_decompile,
+        } = req;
+        self.enforce_decompile_guard(suffix, which, force_decompile)
+            .await?;
         let want_slice = start_line.is_some() || end_line.is_some();
 
         // When `[L:n][0xaddr]| ` prefixes are requested and rz-ghidra is an

@@ -2643,3 +2643,113 @@ async fn tool_profiles_journal_and_repl_parity() {
         let _ = std::fs::remove_file(&journal);
     }
 }
+
+#[tokio::test]
+async fn rizinrc_resilience_raw_po_reapply_and_force_decompile() {
+    let rc_path = std::env::temp_dir().join(format!(
+        "rizin-mcp-agentic-rc-test-{}.rizinrc",
+        std::process::id()
+    ));
+    std::fs::write(
+        &rc_path,
+        concat!(
+            "# Simulated agentic.rizinrc with future/patched keys\n",
+            "e nonexistent.future.key=1\n",
+            "e analysis.depth=11\n",
+            "e analysis.timeout=42\n",
+            "e prj.compress=true\n",
+            "e scr.color=0\n",
+        ),
+    )
+    .expect("write rc");
+
+    for t in transports() {
+        let proj = std::env::temp_dir().join(format!(
+            "rizin-mcp-raw-po-test-{}-{t:?}.rzdb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&proj);
+
+        let s = Session::start(t, |c| {
+            c.allow_write = true;
+            c.rizinrc = Some(rc_path.clone());
+        })
+        .await;
+        s.ok(
+            "open_file",
+            json!({ "path": target(), "analysis": "basic" }),
+        )
+        .await;
+
+        // Valid keys after an unknown key in `--rizinrc` must still be applied.
+        let depth = s
+            .call("command", json!({ "command": "e analysis.depth" }))
+            .await
+            .expect("depth");
+        assert_eq!(
+            depth.content[0].as_text().unwrap().text.trim(),
+            "11",
+            "{t:?}"
+        );
+        let prj_c = s
+            .call("command", json!({ "command": "e prj.compress" }))
+            .await
+            .expect("prj.compress");
+        assert_eq!(
+            prj_c.content[0].as_text().unwrap().text.trim(),
+            "true",
+            "{t:?}"
+        );
+
+        // Perturb eval settings, save project, then reload via raw `command("Po ...")`.
+        // Server must automatically re-apply AGENT_CONFIG_COMMANDS and --rizinrc.
+        s.call(
+            "command",
+            json!({ "command": format!("e asm.bytes=true; e analysis.depth=99; Ps {}", proj.display()) }),
+        )
+        .await
+        .expect("save perturbed project");
+        s.call(
+            "command",
+            json!({ "command": format!("Po {}", proj.display()) }),
+        )
+        .await
+        .expect("raw Po reload");
+
+        let bytes_after = s
+            .call("command", json!({ "command": "e asm.bytes" }))
+            .await
+            .expect("asm.bytes after raw Po");
+        assert_eq!(
+            bytes_after.content[0].as_text().unwrap().text.trim(),
+            "false",
+            "{t:?}: AGENT_CONFIG_COMMANDS must be re-applied after raw Po"
+        );
+        let depth_after = s
+            .call("command", json!({ "command": "e analysis.depth" }))
+            .await
+            .expect("analysis.depth after raw Po");
+        assert_eq!(
+            depth_after.content[0].as_text().unwrap().text.trim(),
+            "11",
+            "{t:?}: --rizinrc must be re-applied after raw Po"
+        );
+
+        // `decompile` accepts `force_decompile` cleanly on normal functions.
+        let dec = s
+            .call(
+                "decompile",
+                json!({ "at": "entry0", "decompiler": "pseudo", "force_decompile": true }),
+            )
+            .await
+            .expect("decompile with force_decompile=true");
+        assert!(
+            !dec.content[0].as_text().unwrap().text.trim().is_empty(),
+            "{t:?}: expected decompile output"
+        );
+
+        let _ = std::fs::remove_file(&proj);
+    }
+
+    let _ = std::fs::remove_file(&rc_path);
+}

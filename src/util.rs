@@ -1261,10 +1261,123 @@ pub fn filter_script_line(line: &str, allow_raw: bool) -> Result<Option<&str>, R
     Ok(Some(s))
 }
 
+/// Maximum effective function byte size (`realsz`, or `size` when `realsz == 0`)
+/// permitted for automatic `rz-ghidra` (`pdg`) decompilation without
+/// `force_decompile: true`.
+pub const MAX_DECOMPILE_FUNC_SIZE: u64 = 25_000;
+/// Maximum CFG basic-block count permitted for automatic `rz-ghidra`
+/// decompilation without `force_decompile: true`.
+pub const MAX_DECOMPILE_FUNC_NBBS: u64 = 400;
+/// Maximum CFG edge count permitted for automatic `rz-ghidra` decompilation
+/// without `force_decompile: true`.
+pub const MAX_DECOMPILE_FUNC_EDGES: u64 = 600;
+/// Chunked/tail-jump functions with a large bounding span but a small CFG
+/// (`nbbs <= 30`, `edges <= 45`) are still fast to decompile.
+pub const LOW_CFG_DECOMPILE_MAX_NBBS: u64 = 30;
+/// Companion edge threshold for [`LOW_CFG_DECOMPILE_MAX_NBBS`].
+pub const LOW_CFG_DECOMPILE_MAX_EDGES: u64 = 45;
+
+/// Evaluate function CFG metrics from `afij` against the oversized-function
+/// `rz-ghidra` hang guard.
+///
+/// Returns `Some(reason)` when automatic decompilation should be refused unless
+/// `force_decompile: true` is passed, or `None` when the function is within
+/// safe bounds.
+pub fn check_decompile_cfg_guard(
+    addr_label: &str,
+    size: u64,
+    realsz: u64,
+    nbbs: u64,
+    edges: u64,
+) -> Option<String> {
+    let eff_size = if realsz > 0 { realsz } else { size };
+    let low_cfg =
+        nbbs > 0 && nbbs <= LOW_CFG_DECOMPILE_MAX_NBBS && edges <= LOW_CFG_DECOMPILE_MAX_EDGES;
+    if (eff_size > MAX_DECOMPILE_FUNC_SIZE && !low_cfg)
+        || nbbs > MAX_DECOMPILE_FUNC_NBBS
+        || edges > MAX_DECOMPILE_FUNC_EDGES
+    {
+        return Some(format!(
+            "refused decompile on oversized/obfuscated function {addr_label} \
+             (size={size}, realsz={eff_size}, nbbs={nbbs}, edges={edges}; limits \
+             realsz<={MAX_DECOMPILE_FUNC_SIZE}, nbbs<={MAX_DECOMPILE_FUNC_NBBS}, \
+             edges<={MAX_DECOMPILE_FUNC_EDGES}) to prevent a long rz-ghidra stall; \
+             use disassemble_function, decompiler=\"pseudo\", or pass force_decompile=true"
+        ));
+    }
+    None
+}
+
+/// Return `true` if a raw Rizin command line contains a `Po <project>` load
+/// subcommand (respecting single/double quotes across `;`-chained segments).
+pub fn contains_project_load(cmd: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+
+    let check_seg = |seg: &str| -> bool {
+        let s = seg.trim_start();
+        if let Some(rest) = s.strip_prefix("Po") {
+            return rest.starts_with(char::is_whitespace);
+        }
+        false
+    };
+
+    for (idx, ch) in cmd.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if ch == ';' && !in_single && !in_double {
+            if check_seg(&cmd[start..idx]) {
+                return true;
+            }
+            start = idx + 1;
+        }
+    }
+    check_seg(&cmd[start..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn decompile_cfg_guard_thresholds() {
+        assert!(check_decompile_cfg_guard("0x401000", 1200, 1200, 20, 30).is_none());
+        // Huge bounding span with small CFG (tail-jump / chunked function) is allowed.
+        assert!(check_decompile_cfg_guard("0x401000", 90_000, 30_000, 12, 18).is_none());
+        // Oversized realsz with non-trivial CFG is refused.
+        let err = check_decompile_cfg_guard("0x401000", 40_000, 30_000, 80, 110).unwrap();
+        assert!(err.contains("force_decompile=true"), "{err}");
+        // Excessive basic blocks or edges are refused even when realsz is small.
+        assert!(check_decompile_cfg_guard("0x401000", 5_000, 5_000, 401, 500).is_some());
+        assert!(check_decompile_cfg_guard("0x401000", 5_000, 5_000, 200, 601).is_some());
+    }
+
+    #[test]
+    fn contains_project_load_detects_po_segments() {
+        assert!(contains_project_load("Po /tmp/sample.rzdb"));
+        assert!(contains_project_load("s entry0; Po \"/tmp/a b.rzdb\"; afl"));
+        assert!(!contains_project_load("Po?"));
+        assert!(!contains_project_load("Poo /tmp/sample.rzdb"));
+        assert!(!contains_project_load("Ps /tmp/sample.rzdb"));
+        assert!(!contains_project_load("CCu \"note; Po fake\" @ 0x1000"));
+    }
 
     #[test]
     fn validate_location_accepts_addresses_and_flags() {

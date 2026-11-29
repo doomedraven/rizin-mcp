@@ -95,9 +95,10 @@ struct Cli {
     #[arg(long, default_value_t = 8)]
     max_sessions: usize,
 
-    /// Optional Rizin startup script (`rizinrc`) sourced after agentic defaults.
-    /// By default the pipe backend runs with `-N` so host `~/.rizinrc` cannot
-    /// inject colors or formatting that break MCP output.
+    /// Optional Rizin startup script (`rizinrc`) sourced after agentic defaults
+    /// (also checks `RIZIN_MCP_RIZINRC`). By default the pipe backend runs with
+    /// `-N` so host `~/.rizinrc` cannot inject colors or formatting that break
+    /// MCP output.
     #[arg(long, value_name = "FILE")]
     rizinrc: Option<PathBuf>,
 
@@ -151,6 +152,11 @@ struct Cli {
     /// disables keep-alive pings).
     #[arg(long, default_value_t = 15)]
     sse_keep_alive: u64,
+
+    /// Disable sticky `Mcp-Session-Id` tracking for `--mcp-transport http` so
+    /// requests succeed across daemon/container restarts without HTTP 404.
+    #[arg(long)]
+    stateless_http: bool,
 }
 
 /// Clap-facing selector for MCP client transport.
@@ -257,7 +263,12 @@ async fn main() -> anyhow::Result<()> {
         allowed_roots.push(canon);
     }
 
-    let rizinrc = match &cli.rizinrc {
+    let rizinrc_input = cli.rizinrc.clone().or_else(|| {
+        std::env::var_os("RIZIN_MCP_RIZINRC")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let rizinrc = match &rizinrc_input {
         Some(path) => {
             let canon = std::fs::canonicalize(path)
                 .map_err(|e| anyhow::anyhow!("invalid --rizinrc {}: {e}", path.display()))?;
@@ -340,6 +351,7 @@ async fn main() -> anyhow::Result<()> {
                     allowed_origins: cli.allowed_origins.clone(),
                     sse_keep_alive: (cli.sse_keep_alive > 0)
                         .then(|| Duration::from_secs(cli.sse_keep_alive)),
+                    stateless: cli.stateless_http,
                 };
                 rizin_mcp::http::serve_http(server, http_cfg).await?;
             }
@@ -353,6 +365,7 @@ async fn main() -> anyhow::Result<()> {
                     &cli.allowed_hosts,
                     &cli.allowed_origins,
                     cli.sse_keep_alive,
+                    cli.stateless_http,
                     transport_mode,
                 );
                 let _ = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);

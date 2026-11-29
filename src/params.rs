@@ -573,6 +573,10 @@ pub struct DecompileParams {
     /// Defaults to `false`.
     #[serde(default)]
     pub include_callees: Option<bool>,
+    /// Bypass the oversized-function CFG guard (`realsz > 25000`, `nbbs > 400`,
+    /// or `edges > 600`) when invoking `rz-ghidra` (`pdg`). Defaults to `false`.
+    #[serde(default)]
+    pub force_decompile: Option<bool>,
 }
 
 /// Parameters for `decompile_batch`.
@@ -597,6 +601,10 @@ pub struct DecompileBatchParams {
     /// Defaults to the server's `--default-format`.
     #[serde(default)]
     pub format: Option<OutputFormat>,
+    /// Bypass the oversized-function CFG guard when invoking `rz-ghidra`.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub force_decompile: Option<bool>,
 }
 
 /// One function rename entry for `annotate_batch`.

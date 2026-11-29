@@ -1088,17 +1088,45 @@ impl SessionManager {
     ///
     /// Runs all built-in config commands in a single `;`-chained round-trip and
     /// tolerates individual missing-key errors on older Rizin releases, while
-    /// propagating transport failures and `--rizinrc` errors.
+    /// propagating transport failures and missing `--rizinrc` paths.
     async fn apply_agent_config(&self, backend: &Backend) -> Result<(), RizinError> {
         let batch = crate::config::AGENT_CONFIG_COMMANDS.join("; ");
         let _ = backend.exec(&batch).await?;
         if let Some(rc_path) = &self.config.rizinrc {
+            if !rc_path.is_file() {
+                return Err(RizinError::FileNotFound(rc_path.display().to_string()));
+            }
             let rc_str = rc_path.to_string_lossy();
             let q = crate::util::quote_arg(&rc_str)?;
             let cmd = format!(". {q}");
-            check(&cmd, backend.exec(&cmd).await?)?;
+            let out = backend.exec(&cmd).await?;
+            if out.status.is_failure() || out.messages.iter().any(|m| m.starts_with("ERROR")) {
+                tracing::warn!(
+                    rizinrc = %rc_path.display(),
+                    status = ?out.status,
+                    detail = %out.detail(),
+                    "non-fatal warning while sourcing --rizinrc"
+                );
+            }
         }
         Ok(())
+    }
+
+    /// Re-apply [`crate::config::AGENT_CONFIG_COMMANDS`] and any configured
+    /// `--rizinrc` to the active/scoped session (e.g. after a raw `Po` project
+    /// load that may overwrite saved `scr.*`/`asm.*`/`hex.*` eval settings).
+    ///
+    /// # Errors
+    /// Returns [`RizinError::NoFileOpen`] or any backend transport error.
+    pub async fn reapply_agent_config(&self) -> Result<(), RizinError> {
+        let Some(managed) = self.resolve_entry(None).await? else {
+            return Err(RizinError::NoFileOpen);
+        };
+        let slot = managed.inner.lock().await;
+        let Some(sess) = slot.session.as_ref() else {
+            return Err(RizinError::NoFileOpen);
+        };
+        self.apply_agent_config(&sess.backend).await
     }
 
     /// Construct the configured backend for `path`.

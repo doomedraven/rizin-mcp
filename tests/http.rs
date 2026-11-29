@@ -184,6 +184,7 @@ async fn streamable_http_auth_origin_sse_and_tools() {
         allowed_hosts: Vec::new(),
         allowed_origins: Vec::new(),
         sse_keep_alive: None,
+        stateless: false,
     };
 
     let task = tokio::spawn(serve_http_on_listener(
@@ -424,4 +425,94 @@ async fn streamable_http_auth_origin_sse_and_tools() {
 
     shutdown.cancel();
     task.await.expect("join").expect("clean server shutdown");
+}
+
+#[tokio::test]
+async fn stateless_http_works_without_session_id_across_restarts() {
+    let transport = if pipe_available() {
+        Transport::Pipe
+    } else {
+        #[cfg(feature = "api")]
+        {
+            Transport::Api
+        }
+        #[cfg(not(feature = "api"))]
+        {
+            eprintln!("skipping stateless HTTP test: no runnable rizin");
+            return;
+        }
+    };
+
+    let token = "stateless-test-token";
+    let auth_header = format!("Bearer {token}");
+
+    for round in 0..2 {
+        let server = RizinServer::new(ServerConfig {
+            transport,
+            rizin_binary: rizin_binary(),
+            allow_raw: false,
+            ..Default::default()
+        });
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let shutdown = CancellationToken::new();
+        let cfg = HttpConfig {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: addr.port(),
+            endpoint: "/mcp".to_string(),
+            auth_token: Some(token.to_string()),
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+            sse_keep_alive: None,
+            stateless: true,
+        };
+        let task = tokio::spawn(serve_http_on_listener(
+            server,
+            listener,
+            cfg,
+            shutdown.clone(),
+        ));
+
+        // Direct tools/list POST without Mcp-Session-Id (even on a brand-new server
+        // instance simulating a container/daemon recycle) succeeds with HTTP 200.
+        let list_resp = send_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[
+                ("Authorization", &auth_header),
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+            ],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": round + 1,
+                "method": "tools/list",
+                "params": {}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(
+            list_resp.status, 200,
+            "stateless tools/list round {round}: {}",
+            list_resp.body
+        );
+        assert!(
+            list_resp.header("mcp-session-id").is_none(),
+            "stateless server must not emit Mcp-Session-Id"
+        );
+        let payload = list_resp.json_payload();
+        assert!(
+            payload["result"]["tools"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            "expected tools list in round {round}: {payload}"
+        );
+
+        shutdown.cancel();
+        task.await.expect("join").expect("clean shutdown");
+    }
 }
