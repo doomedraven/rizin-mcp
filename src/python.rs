@@ -129,7 +129,7 @@ class _RzProxy:
         raw = self._rpc("mapped_segments", max_total_bytes=int(max_total_bytes))
         return [(int(s["base"]), str(s["name"]), base64.b64decode(s["data_b64"])) for s in raw]
 
-    def decompile(self, addr=None, *, decompiler="auto", start_line=None, end_line=None, include_line_prefix=True, include_callees=False):
+    def decompile(self, addr=None, *, decompiler="auto", start_line=None, end_line=None, include_line_prefix=True, include_callees=False, force_decompile=False):
         return self._rpc(
             "decompile",
             at=None if addr is None else str(addr),
@@ -138,9 +138,10 @@ class _RzProxy:
             end_line=end_line,
             include_line_prefix=bool(include_line_prefix),
             include_callees=bool(include_callees),
+            force_decompile=bool(force_decompile),
         )
 
-    def decompile_batch(self, addresses, *, decompiler="auto", max_lines_per_func=150, include_callees=True, include_line_prefix=True):
+    def decompile_batch(self, addresses, *, decompiler="auto", max_lines_per_func=150, include_callees=True, include_line_prefix=True, force_decompile=False):
         return self._rpc(
             "decompile_batch",
             addresses=[str(a) for a in addresses],
@@ -148,6 +149,7 @@ class _RzProxy:
             max_lines_per_func=int(max_lines_per_func),
             include_callees=bool(include_callees),
             include_line_prefix=bool(include_line_prefix),
+            force_decompile=bool(force_decompile),
         )
 
     def disassemble(self, addr=None, count=32):

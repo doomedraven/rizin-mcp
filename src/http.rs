@@ -41,6 +41,10 @@ pub struct HttpConfig {
     pub allowed_origins: Vec<String>,
     /// Interval for SSE keep-alive ping frames (`None` disables keep-alive).
     pub sse_keep_alive: Option<Duration>,
+    /// Serve Streamable HTTP statelessly without requiring sticky
+    /// `Mcp-Session-Id` tracking (`false` by default for backwards
+    /// compatibility). Recommended behind container restarts or load balancers.
+    pub stateless: bool,
 }
 
 impl Default for HttpConfig {
@@ -53,6 +57,7 @@ impl Default for HttpConfig {
             allowed_hosts: Vec::new(),
             allowed_origins: Vec::new(),
             sse_keep_alive: Some(Duration::from_secs(15)),
+            stateless: false,
         }
     }
 }
@@ -137,6 +142,7 @@ async fn bearer_auth(State(state): State<AuthState>, req: Request, next: Next) -
 /// streaming, Host/Origin validation, and optional Bearer auth.
 pub fn build_router(server: RizinServer, cfg: &HttpConfig, shutdown: CancellationToken) -> Router {
     let mut http_cfg = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(!cfg.stateless)
         .with_sse_keep_alive(cfg.sse_keep_alive)
         .with_cancellation_token(shutdown);
 
@@ -198,6 +204,7 @@ pub async fn serve_http(server: RizinServer, cfg: HttpConfig) -> anyhow::Result<
         addr = %listener.local_addr()?,
         endpoint = %normalize_endpoint(&cfg.endpoint),
         auth = cfg.auth_token.as_deref().is_some_and(|t| !t.is_empty()),
+        stateless = cfg.stateless,
         "starting rizin-mcp Streamable HTTP server"
     );
     serve_http_on_listener(server, listener, cfg, shutdown).await
