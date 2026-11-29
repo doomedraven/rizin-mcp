@@ -104,6 +104,15 @@ pub struct ServerConfig {
     /// Whether the debugger tools are permitted. Debugging **executes the target
     /// binary**, so this is off by default and separate from `allow_write`.
     pub allow_debug: bool,
+    /// Whether the lease-scoped `execute_python` REPL tool is exposed.
+    /// Executes arbitrary Python code in a child interpreter, so this is off
+    /// by default.
+    pub allow_python: bool,
+    /// Path or name of the Python 3 executable used by `execute_python`.
+    pub python_binary: String,
+    /// Optional local path to Rizin's `skills/rizin-analysis/SKILL.md`
+    /// exposed via `rizin://docs/rizin-analysis` (no network fetches).
+    pub rizin_skill: Option<PathBuf>,
     /// How long to wait for Rizin to become ready after spawning (and for the
     /// optional initial analysis to finish).
     pub startup_timeout: Duration,
@@ -147,6 +156,9 @@ impl Default for ServerConfig {
             allow_write: false,
             allow_raw: true,
             allow_debug: false,
+            allow_python: false,
+            python_binary: "python3".to_string(),
+            rizin_skill: None,
             startup_timeout: Duration::from_secs(60),
             command_timeout: Duration::from_secs(120),
             max_bytes: 1 << 20, // 1 MiB

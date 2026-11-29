@@ -50,6 +50,19 @@ struct Cli {
     #[arg(long)]
     allow_debug: bool,
 
+    /// Enable the lease-scoped `execute_python` Python 3 REPL tool.
+    #[arg(long)]
+    allow_python: bool,
+
+    /// Path or name of the Python 3 interpreter used by `execute_python`.
+    #[arg(long, default_value = "python3")]
+    python: String,
+
+    /// Optional local path to Rizin's `skills/rizin-analysis/SKILL.md` served
+    /// via `rizin://docs/rizin-analysis` (also checks `RIZIN_MCP_SKILL_PATH`).
+    #[arg(long, value_name = "FILE")]
+    rizin_skill: Option<PathBuf>,
+
     /// Per-command timeout in seconds (a hung command kills the session).
     #[arg(long, default_value_t = 120)]
     command_timeout: u64,
@@ -237,6 +250,9 @@ async fn main() -> anyhow::Result<()> {
         allow_write: cli.allow_write,
         allow_raw: !cli.no_raw,
         allow_debug: cli.allow_debug,
+        allow_python: cli.allow_python,
+        python_binary: cli.python.clone(),
+        rizin_skill: cli.rizin_skill.clone(),
         startup_timeout: Duration::from_secs(cli.startup_timeout),
         command_timeout: Duration::from_secs(cli.command_timeout),
         max_output_bytes: cli.max_output_bytes,

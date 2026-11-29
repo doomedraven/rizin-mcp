@@ -135,6 +135,9 @@ pub const DEBUG_TOOLS: &[&str] = &[
     "debug_status",
 ];
 
+/// The Python REPL tool, offered only with `--allow-python`.
+pub const PYTHON_TOOLS: &[&str] = &["execute_python"];
+
 /// A Model Context Protocol server backed by a Rizin session pool.
 #[derive(Clone)]
 pub struct RizinServer {
@@ -189,6 +192,7 @@ impl RizinServer {
             (config.allow_write, WRITE_TOOLS),
             (config.allow_write, ANNOTATION_TOOLS),
             (config.allow_debug, DEBUG_TOOLS),
+            (config.allow_python, PYTHON_TOOLS),
         ] {
             if !enabled {
                 for name in tools {
@@ -588,6 +592,220 @@ impl RizinServer {
             return Err(RizinError::NoFileOpen.to_error_data());
         }
         Ok(())
+    }
+
+    /// Guard used by the `execute_python` REPL tool.
+    fn ensure_python(&self) -> Result<(), ErrorData> {
+        if !self.manager.config().allow_python {
+            return Err(RizinError::NotPermitted(
+                "execute_python is disabled; start the server with --allow-python".into(),
+            )
+            .to_error_data());
+        }
+        Ok(())
+    }
+
+    /// Dispatch a callback invoked by the lease-scoped Python REPL worker
+    /// (`rz.*` proxy methods) while enforcing all server capability policies.
+    async fn dispatch_python_callback(
+        &self,
+        method: &str,
+        args: Value,
+    ) -> Result<(Value, bool), String> {
+        let err_str = |e: ErrorData| e.message.into_owned();
+        let extract = |res: CallToolResult| -> Result<Value, String> {
+            if res.is_error == Some(true) {
+                let msg = res
+                    .content
+                    .first()
+                    .and_then(|c| c.as_text())
+                    .map(|t| t.text.clone())
+                    .unwrap_or_else(|| "tool returned error".into());
+                return Err(msg);
+            }
+            if let Some(sc) = res.structured_content {
+                return Ok(sc);
+            }
+            let text = res
+                .content
+                .first()
+                .and_then(|c| c.as_text())
+                .map(|t| t.text.clone())
+                .unwrap_or_default();
+            Ok(json!(text))
+        };
+
+        match method {
+            "cmd" => {
+                self.ensure_raw().map_err(err_str)?;
+                let cmd = args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let out = self.manager.cmd(cmd).await.map_err(|e| e.to_string())?;
+                self.manager.bump_mutation_rev().await;
+                Ok((json!(out), true))
+            }
+            "cmdj" => {
+                self.ensure_raw().map_err(err_str)?;
+                let cmd = args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let val = self.manager.cmdj(cmd).await.map_err(|e| e.to_string())?;
+                self.manager.bump_mutation_rev().await;
+                Ok((val, true))
+            }
+            "sql" => {
+                #[cfg(not(feature = "sqlite"))]
+                {
+                    let _ = args;
+                    Err("sql_query requires the sqlite Cargo feature".into())
+                }
+                #[cfg(feature = "sqlite")]
+                {
+                    let q = args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let stmts = crate::sqlite::split_sql_statements(q);
+                    if stmts.is_empty() {
+                        return Err("empty SQL query".into());
+                    }
+                    let max_rows = usize::try_from(
+                        args.get("max_rows")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(crate::sqlite::DEFAULT_MAX_ROWS as u64)
+                            .clamp(1, crate::sqlite::HARD_MAX_ROWS as u64),
+                    )
+                    .unwrap_or(crate::sqlite::DEFAULT_MAX_ROWS);
+                    let refresh = args
+                        .get("refresh")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let format_hex = args
+                        .get("format_hex")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let val = self
+                        .manager
+                        .sql_query(&stmts, max_rows, refresh, format_hex)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok((val, false))
+                }
+            }
+            "read_bytes" => {
+                let addr_raw = args.get("addr").and_then(Value::as_str).unwrap_or("0");
+                let total = usize::try_from(
+                    args.get("length")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .min(crate::python::MAX_READ_BYTES as u64),
+                )
+                .unwrap_or(0);
+                if total == 0 {
+                    return Ok((json!(""), false));
+                }
+                let resolved = self.resolve(addr_raw).await.map_err(err_str)?;
+                let base = parse_address_u64(&resolved);
+                let mut out = Vec::with_capacity(total);
+                let mut off = 0usize;
+                const CHUNK: usize = 32 * 1024;
+                while off < total {
+                    let take = (total - off).min(CHUNK);
+                    let loc = match base {
+                        Some(b) => format!("0x{:x}", b.saturating_add(off as u64)),
+                        None if off == 0 => resolved.clone(),
+                        None => format!("{resolved}+0x{off:x}"),
+                    };
+                    let hex_str = self
+                        .manager
+                        .cmd(&format!("p8 {take} @ {loc}"))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let chunk = parse_hex_bytes(hex_str.trim()).map_err(|e| e.to_string())?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let got = chunk.len();
+                    out.extend_from_slice(&chunk);
+                    if got < take {
+                        break;
+                    }
+                    off += got;
+                }
+                out.truncate(total);
+                Ok((json!(BASE64.encode(out)), false))
+            }
+            "mapped_segments" => {
+                let budget = usize::try_from(
+                    args.get("max_total_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(8 * 1024 * 1024)
+                        .clamp(1024, 16 * 1024 * 1024),
+                )
+                .unwrap_or(8 * 1024 * 1024);
+                let segs = self.read_mapped_segments(budget).await;
+                let arr: Vec<Value> = segs
+                    .into_iter()
+                    .map(|(base, name, bytes)| {
+                        json!({
+                            "base": base,
+                            "name": name,
+                            "data_b64": BASE64.encode(bytes),
+                        })
+                    })
+                    .collect();
+                Ok((Value::Array(arr), false))
+            }
+            "decompile" => {
+                let p: DecompileParams = serde_json::from_value(args).map_err(|e| e.to_string())?;
+                let res = self.decompile(Parameters(p)).await.map_err(err_str)?;
+                let text = res
+                    .content
+                    .first()
+                    .and_then(|c| c.as_text())
+                    .map(|t| t.text.clone())
+                    .unwrap_or_default();
+                let mut val = res.structured_content.unwrap_or_else(|| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("code".into(), json!(text));
+                }
+                Ok((val, false))
+            }
+            "disassemble" => {
+                let p: DisasmParams = serde_json::from_value(args).map_err(|e| e.to_string())?;
+                let res = self.disassemble(Parameters(p)).await.map_err(err_str)?;
+                Ok((extract(res)?, false))
+            }
+            "hexdump" => {
+                let p: HexdumpParams = serde_json::from_value(args).map_err(|e| e.to_string())?;
+                let res = self.hexdump(Parameters(p)).await.map_err(err_str)?;
+                Ok((extract(res)?, false))
+            }
+            "search_memory" => {
+                let p: SearchMemoryParams =
+                    serde_json::from_value(args).map_err(|e| e.to_string())?;
+                let res = self.search_memory(Parameters(p)).await.map_err(err_str)?;
+                Ok((extract(res)?, false))
+            }
+            "annotate_batch" => {
+                let p: AnnotateBatchParams =
+                    serde_json::from_value(args).map_err(|e| e.to_string())?;
+                let res = self.annotate_batch(Parameters(p)).await.map_err(err_str)?;
+                let val = extract(res)?;
+                let mutated = val.get("applied").and_then(Value::as_u64).unwrap_or(0) > 0;
+                Ok((val, mutated))
+            }
+            "save" => {
+                let p: SaveProjectParams =
+                    serde_json::from_value(args).map_err(|e| e.to_string())?;
+                let res = self.save_project(Parameters(p)).await.map_err(err_str)?;
+                Ok((extract(res)?, false))
+            }
+            other => Err(format!("unknown rz helper method: '{other}'")),
+        }
     }
 
     /// Run a JSON command, returning `default` when the command produced no
@@ -1007,6 +1225,107 @@ impl RizinServer {
             }
             Ok(self.json_result(value))
         }
+    }
+
+    /// Run Python 3 code in a persistent lease-scoped REPL with `rz.*` helpers.
+    #[tool(
+        description = "Execute Python 3 code in a persistent lease-scoped REPL with pre-populated \
+        `rz` helpers (`cmd`, `cmdj`, `sql`, `read_bytes`, `mapped_segments`, `decompile`, \
+        `disassemble`, `hexdump`, `search_memory`, `annotate_batch`, `save`, `emulate_snippet`). \
+        Captures bounded stdout/stderr, evaluates final expressions, and persists variables \
+        across calls for the lease. Requires --allow-python.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn execute_python(
+        &self,
+        Parameters(p): Parameters<ExecutePythonParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.ensure_python()?;
+        if p.code.trim().is_empty() {
+            return Err(RizinError::InvalidArgument {
+                arg: "code".into(),
+                reason: "code must not be empty".into(),
+            }
+            .to_error_data());
+        }
+        let persist_globals = p.persist_globals.unwrap_or(true);
+        let max_output_chars = usize::try_from(
+            p.max_output_chars
+                .unwrap_or(crate::python::DEFAULT_MAX_OUTPUT_CHARS as u64)
+                .clamp(256, crate::python::HARD_MAX_OUTPUT_CHARS as u64),
+        )
+        .unwrap_or(crate::python::DEFAULT_MAX_OUTPUT_CHARS);
+
+        let (repl, ctx, key) = self
+            .manager
+            .acquire_python_repl(p.lease_id.as_deref())
+            .await
+            .mcp()?;
+        let timeout = self.manager.config().command_timeout;
+        let cancel = self.manager.current_cancel_token();
+        let req = crate::python::ReplRequest {
+            code: &p.code,
+            persist_globals,
+            max_output_chars,
+            ctx: &ctx,
+            timeout,
+        };
+        let exec_res = {
+            let mut guard = repl.lock().await;
+            guard
+                .exec(&req, cancel.as_ref(), |method, args| async move {
+                    self.dispatch_python_callback(&method, args).await
+                })
+                .await
+        };
+        let out = match exec_res {
+            Ok(out) => out,
+            Err(e) => {
+                self.manager.drop_python_repl(&key).await;
+                return Err(e.to_error_data());
+            }
+        };
+
+        let mut saved_project: Option<String> = None;
+        if p.save.unwrap_or(false) && out.mutated {
+            let save_res = self
+                .save_project(Parameters(SaveProjectParams::default()))
+                .await?;
+            if let Some(sc) = save_res.structured_content
+                && let Some(path) = sc.get("saved").and_then(Value::as_str)
+            {
+                saved_project = Some(path.to_string());
+            }
+        }
+
+        let mut payload = json!({
+            "ok": out.ok,
+            "session_id": ctx.session_id,
+            "stdout": out.stdout,
+            "stderr": out.stderr,
+            "mutated": out.mutated,
+            "output_limit_exceeded": out.output_limit_exceeded,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(ref res) = out.result {
+                obj.insert("result".into(), json!(res));
+            }
+            if let Some(ref rtype) = out.result_type {
+                obj.insert("result_type".into(), json!(rtype));
+            }
+            if let Some(ref err) = out.error {
+                obj.insert("error".into(), json!(err));
+            }
+            if let Some(ref saved) = saved_project {
+                obj.insert("saved_project".into(), json!(saved));
+            }
+        }
+        Ok(self.json_result(payload))
     }
 
     /// Run analysis at a chosen depth.
@@ -4721,6 +5040,10 @@ impl ServerHandler for RizinServer {
         for (uri, name, _) in DOCS_RESOURCES {
             resources.push(Resource::new(*uri, *name));
         }
+        resources.push(Resource::new(
+            "rizin://docs/rizin-analysis",
+            "Local Rizin 0.10 rizin-analysis SKILL.md reference",
+        ));
         Ok(ListResourcesResult::with_all_items(resources))
     }
 
@@ -4746,6 +5069,13 @@ impl ServerHandler for RizinServer {
         if let Some((_, _, doc)) = DOCS_RESOURCES.iter().find(|(u, _, _)| *u == base_uri) {
             let (body, _) =
                 truncate_text((*doc).to_string(), self.manager.config().max_output_bytes);
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(body, uri)]).into());
+        }
+        if base_uri == "rizin://docs/rizin-analysis" {
+            let cfg = self.manager.config();
+            let doc =
+                crate::docs::load_local_rizin_skill(cfg.rizin_skill.as_deref(), &cfg.rizin_binary);
+            let (body, _) = truncate_text(doc, cfg.max_output_bytes);
             return Ok(ReadResourceResult::new(vec![ResourceContents::text(body, uri)]).into());
         }
         let cancel = Some(context.ct.clone());
@@ -5014,12 +5344,14 @@ mod tests {
             allow_raw: true,
             allow_write: true,
             allow_debug: true,
+            allow_python: true,
             ..Default::default()
         });
         let locked = listed(ServerConfig {
             allow_raw: false,
             allow_write: false,
             allow_debug: false,
+            allow_python: false,
             ..Default::default()
         });
         for name in RAW_TOOLS
@@ -5027,21 +5359,26 @@ mod tests {
             .chain(WRITE_TOOLS)
             .chain(ANNOTATION_TOOLS)
             .chain(DEBUG_TOOLS)
+            .chain(PYTHON_TOOLS)
         {
             assert!(all.iter().any(|n| n == name), "{name} missing");
             assert!(!locked.iter().any(|n| n == name), "{name} offered");
         }
         assert_eq!(
             all.len() - locked.len(),
-            RAW_TOOLS.len() + WRITE_TOOLS.len() + ANNOTATION_TOOLS.len() + DEBUG_TOOLS.len()
+            RAW_TOOLS.len()
+                + WRITE_TOOLS.len()
+                + ANNOTATION_TOOLS.len()
+                + DEBUG_TOOLS.len()
+                + PYTHON_TOOLS.len()
         );
-        // The defaults offer raw commands, but neither writing nor debugging.
+        // The defaults offer raw commands, but not writing, debugging, or Python.
         let default = listed(ServerConfig::default());
         assert!(default.iter().any(|n| n == "command"));
         assert!(
             !default
                 .iter()
-                .any(|n| n == "write_hex" || n == "debug_start")
+                .any(|n| n == "write_hex" || n == "debug_start" || n == "execute_python")
         );
     }
 
@@ -5064,12 +5401,19 @@ mod tests {
             // Whatever is gated changes something, except debugger queries.
             let gated = RAW_TOOLS.contains(&name)
                 || WRITE_TOOLS.contains(&name)
-                || ANNOTATION_TOOLS.contains(&name);
+                || ANNOTATION_TOOLS.contains(&name)
+                || PYTHON_TOOLS.contains(&name);
             assert!(!(gated && read_only), "{name} is gated but read-only");
-            if RAW_TOOLS.contains(&name) || DEBUG_TOOLS.contains(&name) {
+            if RAW_TOOLS.contains(&name)
+                || DEBUG_TOOLS.contains(&name)
+                || PYTHON_TOOLS.contains(&name)
+            {
                 assert_eq!(a.open_world_hint, Some(true), "{name}: open world");
             }
-            if WRITE_TOOLS.contains(&name) || RAW_TOOLS.contains(&name) {
+            if WRITE_TOOLS.contains(&name)
+                || RAW_TOOLS.contains(&name)
+                || PYTHON_TOOLS.contains(&name)
+            {
                 assert_eq!(a.destructive_hint, Some(true), "{name}: destructive");
             }
         }

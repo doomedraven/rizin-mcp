@@ -2351,3 +2351,138 @@ async fn sql_query_mirror_and_docs_resources() {
         }
     }
 }
+
+#[tokio::test]
+async fn python_repl_and_skill_resource() {
+    let has_python = std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let skill_path =
+        std::env::temp_dir().join(format!("rizin-mcp-test-skill-{}.md", std::process::id()));
+    std::fs::write(&skill_path, "# Test Local Rizin Skill\nUse `afxj`.\n").unwrap();
+
+    for t in transports() {
+        // Default config hides and refuses execute_python.
+        let locked = Session::start(t, |_| {}).await;
+        let err = locked
+            .call("execute_python", json!({ "code": "1 + 1" }))
+            .await;
+        assert!(
+            err.is_err(),
+            "{t:?}: execute_python must be disabled by default"
+        );
+        drop(locked);
+
+        let s = Session::start(t, |c| {
+            c.allow_python = true;
+            c.allow_write = true;
+            c.rizin_skill = Some(skill_path.clone());
+        })
+        .await;
+
+        // Local skill resource works without opening a file and makes zero network calls.
+        let doc = s
+            .client
+            .read_resource(ReadResourceRequestParams::new(
+                "rizin://docs/rizin-analysis",
+            ))
+            .await
+            .expect("rizin-analysis doc");
+        let doc_text = match &doc.contents[0] {
+            ResourceContents::TextResourceContents { text, .. } => text.as_str(),
+            _ => panic!("expected text resource"),
+        };
+        assert!(doc_text.contains("# Test Local Rizin Skill"), "{t:?}");
+
+        if !has_python {
+            continue;
+        }
+
+        // Open a sample with two refcounted leases so we verify per-lease namespace isolation.
+        let opened_a = s
+            .ok(
+                "open_file",
+                json!({ "path": target(), "analysis": "basic", "client_id": "worker_a" }),
+            )
+            .await;
+        let lease_a = opened_a["lease_id"].as_str().unwrap().to_string();
+        let opened_b = s
+            .ok(
+                "open_file",
+                json!({ "path": target(), "analysis": "basic", "reuse": true, "client_id": "worker_b" }),
+            )
+            .await;
+        let lease_b = opened_b["lease_id"].as_str().unwrap().to_string();
+
+        // Call 1 on lease A: set persistent variable + call rz.read_bytes & rz.cmd.
+        let r1 = s
+            .ok(
+                "execute_python",
+                json!({
+                    "lease_id": lease_a,
+                    "code": "magic = rz.read_bytes('entry0', 4)\npos = rz.cmd('s').strip()\nprint('len', len(magic))\nlen(magic) == 4 and pos.startswith('0x')"
+                }),
+            )
+            .await;
+        assert_eq!(r1["ok"], true, "{t:?}: {r1}");
+        assert_eq!(r1["stdout"], "len 4\n", "{t:?}: {r1}");
+        assert_eq!(r1["result"], "True", "{t:?}: {r1}");
+
+        // Call 2 on lease A sees `magic`; lease B does NOT see `magic`.
+        let r2 = s
+            .ok(
+                "execute_python",
+                json!({ "lease_id": lease_a, "code": "len(magic)" }),
+            )
+            .await;
+        assert_eq!(r2["ok"], true, "{t:?}: {r2}");
+        assert_eq!(r2["result"], "4", "{t:?}: {r2}");
+
+        let r_b = s
+            .ok(
+                "execute_python",
+                json!({ "lease_id": lease_b, "code": "'magic' in globals()" }),
+            )
+            .await;
+        assert_eq!(r_b["ok"], true, "{t:?}: {r_b}");
+        assert_eq!(r_b["result"], "False", "{t:?}: {r_b}");
+
+        #[cfg(feature = "sqlite")]
+        {
+            let r_sql = s
+                .ok(
+                    "execute_python",
+                    json!({
+                        "lease_id": lease_a,
+                        "code": "rz.sql('SELECT COUNT(*) AS n FROM sections')['rows'][0][0] >= 1"
+                    }),
+                )
+                .await;
+            assert_eq!(r_sql["ok"], true, "{t:?}: {r_sql}");
+            assert_eq!(r_sql["result"], "True", "{t:?}: {r_sql}");
+        }
+
+        // Runaway stdout loop aborts cleanly.
+        let r_oom = s
+            .ok(
+                "execute_python",
+                json!({
+                    "lease_id": lease_a,
+                    "max_output_chars": 256,
+                    "code": "for i in range(1000): print('X' * 32)"
+                }),
+            )
+            .await;
+        assert_eq!(r_oom["ok"], false, "{t:?}: {r_oom}");
+        assert_eq!(r_oom["output_limit_exceeded"], true, "{t:?}: {r_oom}");
+
+        // Release lease A cleanly.
+        let rel = s.ok("close_file", json!({ "lease_id": lease_a })).await;
+        assert_eq!(rel["closed"], false, "{t:?}: {rel}");
+        assert_eq!(rel["remaining_leases"], 1, "{t:?}: {rel}");
+    }
+
+    let _ = std::fs::remove_file(&skill_path);
+}

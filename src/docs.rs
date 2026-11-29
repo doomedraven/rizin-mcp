@@ -132,6 +132,84 @@ pub fn lookup_trap_hints(query: &str) -> Vec<&'static str> {
     hints
 }
 
+/// Maximum size of a local `rizin-analysis/SKILL.md` file read into memory.
+const MAX_SKILL_BYTES: u64 = 256 * 1024;
+
+/// Fallback notice served for `rizin://docs/rizin-analysis` when no local
+/// `skills/rizin-analysis/SKILL.md` is installed.
+const SKILL_NOT_FOUND_DOC: &str = r#"# Rizin Analysis Skill (`rizin://docs/rizin-analysis`)
+
+No local `skills/rizin-analysis/SKILL.md` was found on disk (network fetches are disabled).
+
+To expose the upstream Rizin 0.10 CLI/RzIL/table-query skill locally, start `rizin-mcp` with:
+
+```sh
+rizin-mcp --rizin-skill /path/to/rizin/skills/rizin-analysis/SKILL.md
+```
+
+Or set the `RIZIN_MCP_SKILL_PATH` environment variable.
+"#;
+
+/// Load Rizin's `skills/rizin-analysis/SKILL.md` from local disk only (never
+/// performs outbound network requests).
+///
+/// Search order:
+/// 1. `explicit` (`--rizin-skill`)
+/// 2. `RIZIN_MCP_SKILL_PATH` environment variable
+/// 3. `<rizin-prefix>/share[/doc]/rizin/skills/rizin-analysis/SKILL.md`
+/// 4. `/usr/local/share/rizin/skills/rizin-analysis/SKILL.md` and `/usr/share/...`
+/// 5. Ancestors of the current working directory (`skills/rizin-analysis/SKILL.md`)
+pub fn load_local_rizin_skill(explicit: Option<&std::path::Path>, rizin_binary: &str) -> String {
+    use std::path::{Path, PathBuf};
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = explicit {
+        candidates.push(p.to_path_buf());
+    }
+    if let Ok(env_p) = std::env::var("RIZIN_MCP_SKILL_PATH") {
+        let trimmed = env_p.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(prefix) = Path::new(rizin_binary)
+        .parent()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        candidates.push(prefix.join("share/rizin/skills/rizin-analysis/SKILL.md"));
+        candidates.push(prefix.join("share/doc/rizin/skills/rizin-analysis/SKILL.md"));
+    }
+    candidates.push(PathBuf::from(
+        "/usr/local/share/rizin/skills/rizin-analysis/SKILL.md",
+    ));
+    candidates.push(PathBuf::from(
+        "/usr/share/rizin/skills/rizin-analysis/SKILL.md",
+    ));
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = Some(cwd.as_path());
+        for _ in 0..4 {
+            if let Some(dir) = cur {
+                candidates.push(dir.join("skills/rizin-analysis/SKILL.md"));
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+
+    for path in candidates {
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+            && meta.len() <= MAX_SKILL_BYTES
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            return text;
+        }
+    }
+    SKILL_NOT_FOUND_DOC.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +220,24 @@ mod tests {
         assert!(!lookup_trap_hints("agj").is_empty());
         assert!(!lookup_trap_hints("bin.relocs.apply").is_empty());
         assert!(lookup_trap_hints("zzz_nonexistent_cmd_xyz").is_empty());
+    }
+
+    #[test]
+    fn load_local_rizin_skill_reads_explicit_file_and_falls_back_cleanly() {
+        let tmp =
+            std::env::temp_dir().join(format!("rizin-mcp-skill-test-{}.md", std::process::id()));
+        std::fs::write(&tmp, "# Custom Local Skill\nbody\n").unwrap();
+        let loaded = load_local_rizin_skill(Some(&tmp), "rizin");
+        assert!(loaded.contains("# Custom Local Skill"));
+        let _ = std::fs::remove_file(&tmp);
+
+        let fallback = load_local_rizin_skill(
+            Some(std::path::Path::new("/definitely/missing/SKILL.md")),
+            "/nonexistent/bin/rizin",
+        );
+        assert!(
+            fallback.contains("--rizin-skill") || fallback.contains("rizin-analysis"),
+            "{fallback}"
+        );
     }
 }

@@ -49,6 +49,7 @@ pub mod http;
 pub mod output;
 pub mod params;
 pub mod pipe;
+pub mod python;
 #[cfg(feature = "api")]
 pub mod rzcore;
 pub mod server;

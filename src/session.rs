@@ -203,12 +203,16 @@ struct ReuseKey {
     base_addr: Option<u64>,
 }
 
-/// One managed session entry in the pool, with its own command mutex and
-/// refcounted leases.
+/// One managed session entry in the pool, with its own command mutex,
+/// refcounted leases, and lease-isolated Python REPL workers.
 struct ManagedSession {
     id: String,
     reuse_key: Option<ReuseKey>,
     inner: Mutex<Slot>,
+    /// Lease-scoped persistent Python 3 REPL workers (`lease_id` or `"default"`).
+    /// Stored outside `inner` so Python `rz.*` callbacks into `SessionManager`
+    /// never deadlock on `inner`.
+    repls: Mutex<BTreeMap<String, Arc<Mutex<crate::python::PythonRepl>>>>,
 }
 
 /// The live backend, journal, and refcounted leases of one session.
@@ -836,14 +840,17 @@ impl SessionManager {
                 pool.remove(&old_id)
             };
             if let Some(old) = removed {
-                let mut slot = old.inner.lock().await;
-                slot.ended = None;
-                slot.session = None;
-                slot.leases.clear();
-                #[cfg(feature = "sqlite")]
                 {
-                    slot.sqlite = None;
+                    let mut slot = old.inner.lock().await;
+                    slot.ended = None;
+                    slot.session = None;
+                    slot.leases.clear();
+                    #[cfg(feature = "sqlite")]
+                    {
+                        slot.sqlite = None;
+                    }
                 }
+                old.repls.lock().await.clear();
             }
         }
 
@@ -939,6 +946,7 @@ impl SessionManager {
                 #[cfg(feature = "sqlite")]
                 sqlite: None,
             }),
+            repls: Mutex::new(BTreeMap::new()),
         });
 
         {
@@ -1186,6 +1194,10 @@ impl SessionManager {
 
         if !slot.leases.is_empty() {
             let remaining = slot.leases.len();
+            drop(slot);
+            if let Some(lid) = lease_id {
+                managed.repls.lock().await.remove(lid);
+            }
             return Ok(CloseInfo {
                 closed: false,
                 session_id: Some(managed.id.clone()),
@@ -1204,6 +1216,7 @@ impl SessionManager {
             slot.sqlite = None;
         }
         drop(slot);
+        managed.repls.lock().await.clear();
 
         {
             let mut pool = self.pool.write().await;
@@ -1299,6 +1312,96 @@ impl SessionManager {
             let mut slot = managed.inner.lock().await;
             slot.journal.push(cmd);
             slot.mutation_rev = slot.mutation_rev.wrapping_add(1);
+        }
+    }
+
+    /// Return the current MCP request cancellation token, if any.
+    pub fn current_cancel_token(&self) -> Option<CancellationToken> {
+        Self::current_scoped_cancel()
+    }
+
+    /// Acquire (or spawn) the lease-scoped [`crate::python::PythonRepl`] for
+    /// the active/scoped session together with its [`crate::python::ReplContext`]
+    /// and internal map key.
+    ///
+    /// # Errors
+    /// Returns [`RizinError::NoFileOpen`], [`RizinError::SessionClosed`],
+    /// [`RizinError::InvalidArgument`] (unknown `lease_id`), or [`RizinError::Io`].
+    pub async fn acquire_python_repl(
+        &self,
+        lease_id: Option<&str>,
+    ) -> Result<
+        (
+            Arc<Mutex<crate::python::PythonRepl>>,
+            crate::python::ReplContext,
+            String,
+        ),
+        RizinError,
+    > {
+        let Some(managed) = self.resolve_entry(None).await? else {
+            return Err(RizinError::NoFileOpen);
+        };
+        let (ctx, key) = {
+            let slot = managed.inner.lock().await;
+            let Some(sess) = slot.session.as_ref() else {
+                return Err(RizinError::NoFileOpen);
+            };
+            if !sess.backend.is_alive() {
+                return Err(RizinError::SessionClosed);
+            }
+            let key = match lease_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(lid) => {
+                    if !slot.leases.contains_key(lid) {
+                        return Err(RizinError::InvalidArgument {
+                            arg: lid.to_string(),
+                            reason: format!("unknown lease_id for session '{}'", managed.id),
+                        });
+                    }
+                    lid.to_string()
+                }
+                None => "default".to_string(),
+            };
+            let bits = sess
+                .backend
+                .cmdj("ij")
+                .await
+                .ok()
+                .and_then(|v| v.get("bin")?.get("bits")?.as_u64())
+                .and_then(|b| u32::try_from(b).ok())
+                .unwrap_or(64);
+            let ctx = crate::python::ReplContext {
+                session_id: managed.id.clone(),
+                file: sess.file.clone(),
+                project: sess.project.clone(),
+                bits,
+            };
+            (ctx, key)
+        };
+
+        let existing = { managed.repls.lock().await.get(&key).cloned() };
+        if let Some(repl) = existing {
+            if repl.lock().await.is_alive() {
+                return Ok((repl, ctx, key));
+            }
+            managed.repls.lock().await.remove(&key);
+        }
+
+        let spawned = Arc::new(Mutex::new(crate::python::PythonRepl::spawn(
+            &self.config.python_binary,
+        )?));
+        let mut map = managed.repls.lock().await;
+        let entry = map
+            .entry(key.clone())
+            .or_insert_with(|| spawned.clone())
+            .clone();
+        Ok((entry, ctx, key))
+    }
+
+    /// Discard a lease's Python REPL worker (e.g. after timeout, cancellation,
+    /// or worker crash) so the next call spawns a fresh process.
+    pub async fn drop_python_repl(&self, key: &str) {
+        if let Ok(Some(managed)) = self.resolve_entry(None).await {
+            managed.repls.lock().await.remove(key);
         }
     }
 

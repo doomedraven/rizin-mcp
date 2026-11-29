@@ -773,6 +773,32 @@ pub struct SqlQueryParams {
     pub format: Option<OutputFormat>,
 }
 
+/// Parameters for `execute_python`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ExecutePythonParams {
+    /// Python 3 source code to run in the lease-scoped REPL namespace.
+    /// Pre-populated helpers: `rz` (`cmd`, `cmdj`, `sql`, `read_bytes`,
+    /// `mapped_segments`, `decompile`, `disassemble`, `hexdump`,
+    /// `search_memory`, `annotate_batch`, `save`, `emulate_snippet`),
+    /// `session_id`, `file_path`, and `project_path`.
+    pub code: String,
+    /// Optional lease ID returned by `open_file` to isolate persistent globals
+    /// per lease (defaults to the session's shared default namespace).
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    /// Keep variables across `execute_python` calls for this lease (default `true`).
+    #[serde(default)]
+    pub persist_globals: Option<bool>,
+    /// Maximum captured `stdout`/`stderr` characters before aborting a runaway
+    /// loop (default 65536, max 262144).
+    #[serde(default)]
+    pub max_output_chars: Option<u64>,
+    /// Flush the session's bound `.rzdb` project (`Ps`) if code mutated the
+    /// session (default `false`; requires `--allow-write` and a bound project).
+    #[serde(default)]
+    pub save: Option<bool>,
+}
+
 /// Parameters for FLIRT tools that take a signature file path.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FlirtFileParams {

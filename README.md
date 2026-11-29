@@ -105,6 +105,12 @@ produces the full listing, which the server then slices.
   so Rizin 0.10 can abort a slow command without tearing down the session
   (escalating to `SIGKILL` after a short grace window if unresponsive).
 - `command`, `command_json`, `command_batch` — raw Rizin passthrough (see *Security* below)
+- `execute_python` — persistent lease-scoped Python 3 REPL with pre-populated
+  `rz` helpers (`cmd`, `cmdj`, `sql`, `read_bytes`, `mapped_segments`,
+  `decompile`, `disassemble`, `hexdump`, `search_memory`, `annotate_batch`,
+  `save`, and optional `emulate_snippet` via Unicorn), bounded stdout/stderr,
+  and per-lease global isolation (disabled by default; enable with
+  `--allow-python`)
 
 **Binary information**
 - `binary_info`, `entrypoints`, `sections`, `segments`, `relocations`
@@ -185,7 +191,8 @@ produces the full listing, which the server then slices.
 **Resources:** `rizin://info`, `rizin://functions`, `rizin://strings`,
 `rizin://sections`, `rizin://imports`, `rizin://exports`, `rizin://symbols`,
 `rizin://entrypoints`, `rizin://headers`, `rizin://docs/workflow`,
-`rizin://docs/sql-schema`, plus the template `rizin://disasm/{address}`.
+`rizin://docs/sql-schema`, `rizin://docs/rizin-analysis`, plus the template
+`rizin://disasm/{address}`.
 
 **Prompts:** `triage_binary`, `analyze_function`, `find_vulnerabilities`.
 
@@ -375,7 +382,10 @@ rizin-mcp [FILE] [OPTIONS]
   --analysis <LEVEL>          none | basic | full | experimental (default: basic)
   --allow-write               Permit write mode and the write_* tools
   --allow-debug               Permit the debug_* tools (executes the target!)
-  --no-raw                    Disable the raw `command` / `command_json` tools
+  --allow-python              Permit the lease-scoped `execute_python` Python 3 REPL
+  --python <PATH>             Python 3 executable for `execute_python` (default: python3)
+  --rizin-skill <FILE>        Local path to Rizin's `skills/rizin-analysis/SKILL.md` for `rizin://docs/rizin-analysis`
+  --no-raw                    Disable the raw `command` / `command_json` / `command_batch` tools
   --command-timeout <SECS>    Per-command timeout (default: 120)
   --startup-timeout <SECS>    Startup/analysis timeout (default: 60)
   --max-output-bytes <BYTES>  Maximum size of one tool result or resource (default: 131072)
@@ -422,17 +432,22 @@ Two capabilities are gated:
   `rizin` subprocess (whose stdout can't corrupt the protocol stream, and which
   can be force-killed if it hangs), whereas the in-process `api` backend shares
   the server's file descriptors and cannot hard-cancel a wedged debuggee.
+- **Python REPL** (`execute_python`) runs Python 3 code in a persistent
+  lease-scoped child interpreter, which is arbitrary code execution on the host
+  (or container). It is **off by default**; enable with `--allow-python` only in
+  trusted or sandboxed environments.
 
 Every tool carries MCP safety hints (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`), so clients can tell the queries from the
-tools that change the session, the file, or the world (raw commands and the
-debugger are open-world).
+tools that change the session, the file, or the world (raw commands, the
+debugger, and the Python REPL are open-world).
 
 A tool whose capability is disabled is left out of `tools/list` altogether
 (and refused if called anyway), so clients do not offer or try it: the raw
 tools with `--no-raw`, the write and annotation tools (including
-`flirt_create`, which writes a file) without `--allow-write`, and the
-`debug_*` tools without `--allow-debug`.
+`flirt_create`, which writes a file) without `--allow-write`, the
+`debug_*` tools without `--allow-debug`, and `execute_python` without
+`--allow-python`.
 
 Addresses and flag names passed to tools are validated against a strict
 character set, filesystem path arguments are double-quoted so Rizin shell
