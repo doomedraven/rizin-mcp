@@ -120,7 +120,9 @@ produces the full listing, which the server then slices.
   pagination, `[L:n][0xaddr]| ` prefixes, callee summaries (`afxj`), and
   batching up to 8 functions per call. `decompilers` reports which engines are
   available.
-- `hexdump`, `read_bytes` (hex or base64), `instruction_analysis`
+- `hexdump`, `view_memory` (WYSIWYG auto/code/data/strings/struct inspector
+  with map permissions and incoming xrefs), `read_bytes` (hex or base64),
+  `instruction_analysis`
 
 **Function signatures & FLIRT**
 - `function_signature` (C prototype), `function_signature_bytes` (signature
@@ -141,7 +143,9 @@ produces the full listing, which the server then slices.
 
 **Searching**
 - `search_string`, `search_bytes`, `search_value` (1/2/4/8-byte integers),
-  `search_rop` (ROP gadgets), `search_magic`, `search_crypto`
+  `search_rop` (ROP gadgets), `search_magic`, `search_crypto`, `search_memory`
+  (unified hex/value/string/crypto/single-byte XOR search with UTF-16LE and
+  containing-function/section enrichment)
 
 **Diffing**
 - `compare_bytes` (against a hex pattern), `compare_file` (against another file)
