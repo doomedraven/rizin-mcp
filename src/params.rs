@@ -685,6 +685,56 @@ pub struct CommandBatchParams {
     pub format: Option<OutputFormat>,
 }
 
+/// Parameters for `view_memory`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct ViewMemoryParams {
+    /// Optional location (hex address or flag/symbol). Defaults to current seek.
+    #[serde(default)]
+    pub at: Option<String>,
+    /// Number of bytes (or instructions for `code` mode, capped at 200) to render
+    /// (default 128, max 4096).
+    #[serde(default)]
+    pub length: Option<u64>,
+    /// Inspection mode: `auto` (default), `code`, `data`, `strings`, or `struct`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// C struct/type name when `mode` is `struct` (or `auto` with a struct).
+    #[serde(default)]
+    pub struct_type: Option<String>,
+    /// Output representation: `text` (default WYSIWYG view) or `json`.
+    #[serde(default)]
+    pub format: Option<OutputFormat>,
+}
+
+/// Parameters for `search_memory`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct SearchMemoryParams {
+    /// Pattern to search for (hex bytes with `?`/`.` wildcards, integer/hex
+    /// immediate, ASCII/UTF-16LE string, or XOR string; optional for `crypto`).
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Search mode: `hex` (default), `value`, `string`, `crypto`, or `xor`
+    /// (single-byte `0x01..=0xff` XOR brute-force).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Integer width in bytes (`1`, `2`, `4`, or `8`) for `value` mode.
+    #[serde(default)]
+    pub width: Option<u64>,
+    /// Maximum hits to return (default 50, max 500).
+    #[serde(default)]
+    pub max_hits: Option<u64>,
+    /// Case-sensitive match for `string` mode (default `false`).
+    #[serde(default)]
+    pub case_sensitive: Option<bool>,
+    /// String encoding for `string` and `xor` modes: `ascii` (default) or
+    /// `utf16le`.
+    #[serde(default)]
+    pub encoding: Option<String>,
+    /// Output representation: `text` or `json` (defaults to `--default-format`).
+    #[serde(default)]
+    pub format: Option<OutputFormat>,
+}
+
 /// Parameters for `reference`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReferenceParams {

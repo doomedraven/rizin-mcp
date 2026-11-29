@@ -22,8 +22,8 @@ const COMMANDS: &[&str] = &[
     "flj", "fslj", "fss+", "fss-", "f+", "f-", "fd", // functions and references
     "aflj", "afij", "afvlj", "af", "afn", "afvn", "afs", "afsj", "afsbj", "axtj", "axfj", "afxj",
     "agf", // printing
-    "pdj", "pdfj", "pdr", "pxj", "p8", "pa", "aoj", "ph", "phlj", "plf", "Lcj", "aij", "omlj",
-    // comments, projects, writing
+    "pdj", "pdfj", "pdr", "pxj", "p8", "pa", "tp", "aoj", "ph", "phlj", "plf", "Lcj", "aij",
+    "omlj", // comments, projects, writing
     "CC", "CCu", "CC-", "CC.", "Po", "Ps", "wx", // searching and diffing
     "/xj", "/v1j", "/v2j", "/v4j", "/v8j", "/Rj", "/mj", "/cmj", "cxj", "cfj",
     // FLIRT and RzIL
@@ -32,7 +32,7 @@ const COMMANDS: &[&str] = &[
 ];
 
 /// Commands that appeared in Rizin 0.10 and are used only when present.
-const SINCE_0_10: &[&str] = &["_s", "Flj", "?+j"];
+const SINCE_0_10: &[&str] = &["_s", "Flj", "?+j", "/zj"];
 
 /// Commands of optional plugins, which may be missing.
 const PLUGIN_COMMANDS: &[&str] = &["pdg", "pdgj", "pdgo", "pdd", "sil"];

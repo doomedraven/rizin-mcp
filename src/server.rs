@@ -25,12 +25,14 @@ use crate::params::*;
 use crate::session::{AnalysisLevel, OpenOptions, SessionManager};
 use crate::status::CmdStatus;
 use crate::util::{
-    at_suffix, clamp_count, extract_io_map_ranges, format_decompile_annotated,
-    format_decompile_lines, format_disasm_ops_text, format_hexdump_text, gadget_matches_exactly,
-    parse_address_u64, parse_hex_bytes, parse_instructions, parse_rop_query, quote_arg,
-    search_command_tree, strip_rz_ghidra_warnings, to_hex, validate_algo, validate_contained_path,
-    validate_flag_name, validate_location, validate_number, validate_project_extension,
-    validate_script_extension,
+    CRYPTO_CONSTANT_PATTERNS, at_suffix, clamp_count, extract_io_map_ranges,
+    format_decompile_annotated, format_decompile_lines, format_disasm_ops_text,
+    format_hexdump_text, format_search_memory_text, gadget_matches_exactly,
+    lookup_containing_function, parse_address_u64, parse_hex_bytes, parse_instructions,
+    parse_rop_query, quote_arg, scan_xor_single_byte, search_command_tree,
+    strip_rz_ghidra_warnings, to_hex, validate_algo, validate_contained_path, validate_flag_name,
+    validate_location, validate_number, validate_project_extension, validate_script_extension,
+    validate_type_name,
 };
 
 /// Resources exposed by the server: `(uri, display name, rizin JSON command)`.
@@ -2146,6 +2148,318 @@ impl RizinServer {
         ))
     }
 
+    /// Unified WYSIWYG memory inspector (`auto`, `code`, `data`, `strings`,
+    /// `struct`).
+    #[tool(
+        description = "Inspect memory at a location in WYSIWYG form (`mode`: `auto`, `code`, \
+        `data`, `strings`, or `struct` with `struct_type`). Shows IO map permissions (`omlj`), \
+        symbol label (`fd`), incoming xrefs (`axtj`), and rendered code/hexdump/strings/struct.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn view_memory(
+        &self,
+        Parameters(p): Parameters<ViewMemoryParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let raw_mode = p.mode.as_deref().unwrap_or("auto").trim().to_lowercase();
+        if !matches!(
+            raw_mode.as_str(),
+            "auto" | "code" | "data" | "strings" | "struct"
+        ) {
+            return Err(RizinError::InvalidArgument {
+                arg: raw_mode,
+                reason: "mode must be one of 'auto', 'code', 'data', 'strings', or 'struct'".into(),
+            }
+            .to_error_data());
+        }
+        let length = p.length.unwrap_or(128).clamp(1, 4096);
+        let struct_type = match p.struct_type.as_deref() {
+            Some(st) if !st.trim().is_empty() => Some(validate_type_name(st).mcp()?),
+            _ => None,
+        };
+
+        let base_str = match p.at.as_deref() {
+            Some(loc) => self.resolve(loc).await?,
+            None => self.manager.cmd("s").await.mcp()?.trim().to_string(),
+        };
+        let base_addr = parse_address_u64(&base_str).ok_or_else(|| {
+            RizinError::InvalidArgument {
+                arg: p.at.clone().unwrap_or(base_str.clone()),
+                reason: "could not resolve starting address".into(),
+            }
+            .to_error_data()
+        })?;
+        let addr_hex = format!("0x{base_addr:x}");
+
+        let omlj = self.cmdj_optional("omlj", json!([])).await?;
+        let maps = extract_io_map_ranges(&omlj);
+        let covering_map = omlj.as_array().and_then(|arr| {
+            arr.iter().find_map(|m| {
+                let from = m.get("from")?.as_u64()?;
+                let to = m.get("to")?.as_u64()?;
+                if base_addr >= from && base_addr < to {
+                    Some(json!({
+                        "from": format!("0x{from:x}"),
+                        "to": format!("0x{to:x}"),
+                        "name": m.get("name").and_then(Value::as_str).unwrap_or(""),
+                        "perm": m.get("perm").and_then(Value::as_str).unwrap_or(""),
+                    }))
+                } else {
+                    None
+                }
+            })
+        });
+
+        let flag_desc = self
+            .manager
+            .exec(&format!("fd @ {addr_hex}"))
+            .await
+            .ok()
+            .map(|o| o.output.trim().to_string())
+            .unwrap_or_default();
+
+        let raw_xrefs = self
+            .cmdj_optional(&format!("axtj @ {addr_hex}"), json!([]))
+            .await?;
+        let xrefs: Vec<Value> = raw_xrefs
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .take(10)
+                    .filter_map(|xr| {
+                        let from = xr.get("from")?.as_u64()?;
+                        Some(json!({
+                            "from": format!("0x{from:x}"),
+                            "type": xr.get("type").and_then(Value::as_str).unwrap_or(""),
+                            "opcode": xr.get("opcode").and_then(Value::as_str).unwrap_or(""),
+                        }))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let eff_mode = if raw_mode == "auto" {
+            if struct_type.is_some() {
+                "struct"
+            } else {
+                let afi = self
+                    .cmdj_optional(&format!("afij @ {addr_hex}"), json!([]))
+                    .await?;
+                let in_fcn = afi.as_array().is_some_and(|a| !a.is_empty());
+                let is_exec = covering_map
+                    .as_ref()
+                    .and_then(|m| m.get("perm").and_then(Value::as_str))
+                    .is_some_and(|perm| perm.contains('x'));
+                if in_fcn || is_exec {
+                    "code"
+                } else if flag_desc.starts_with("str.") {
+                    "strings"
+                } else {
+                    "data"
+                }
+            }
+        } else {
+            raw_mode.as_str()
+        };
+
+        let mut header_parts = vec![format!("mode={eff_mode}"), format!("addr={addr_hex}")];
+        if let Some(ref cm) = covering_map {
+            let name = cm.get("name").and_then(Value::as_str).unwrap_or("");
+            let perm = cm.get("perm").and_then(Value::as_str).unwrap_or("");
+            header_parts.push(format!("map={name}({perm})"));
+        }
+        if !flag_desc.is_empty() {
+            header_parts.push(format!("symbol={flag_desc}"));
+        }
+        let mut lines = vec![format!("# view_memory ({})", header_parts.join(", "))];
+        if !xrefs.is_empty() {
+            let xr_str: Vec<String> = xrefs
+                .iter()
+                .filter_map(|x| {
+                    let f = x.get("from")?.as_str()?;
+                    let t = x.get("type").and_then(Value::as_str).unwrap_or("");
+                    Some(if t.is_empty() {
+                        f.to_string()
+                    } else {
+                        format!("{t}:{f}")
+                    })
+                })
+                .collect();
+            if !xr_str.is_empty() {
+                lines.push(format!("; XREFS TO {addr_hex}: {}", xr_str.join(", ")));
+            }
+        }
+
+        let mut meta = json!({
+            "address": addr_hex,
+            "mode": eff_mode,
+            "symbol": flag_desc,
+            "xrefs": xrefs,
+        });
+        if let Some(cm) = covering_map {
+            meta["map"] = cm;
+        }
+
+        match eff_mode {
+            "struct" => {
+                let st = struct_type.ok_or_else(|| {
+                    RizinError::InvalidArgument {
+                        arg: "struct_type".into(),
+                        reason: "view_memory mode='struct' requires a non-empty 'struct_type'"
+                            .into(),
+                    }
+                    .to_error_data()
+                })?;
+                let qst = quote_arg(&st).mcp()?;
+                let out = self
+                    .manager
+                    .cmd(&format!("tp {qst} @ {addr_hex}"))
+                    .await
+                    .mcp()?;
+                lines.push(out.trim_end().to_string());
+                meta["struct_type"] = json!(st);
+            }
+            "code" => {
+                let max_insns = length.clamp(1, 200);
+                let ops = self
+                    .manager
+                    .cmdj(&format!("pdj {max_insns} @ {addr_hex}"))
+                    .await
+                    .mcp()?;
+                let arr = ops.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                lines.push(format_disasm_ops_text(arr));
+                meta["instruction_count"] = json!(arr.len());
+            }
+            "strings" => {
+                let slen = length.min(512);
+                let raw = self
+                    .manager
+                    .cmdj(&format!("pxj {slen} @ {addr_hex}"))
+                    .await
+                    .mcp()?;
+                let bytes: Vec<u8> = raw
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_u64().map(|n| (n & 0xff) as u8))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let nul_pos = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                let ascii_slice = &bytes[..nul_pos];
+                let ascii_s = if !ascii_slice.is_empty()
+                    && ascii_slice
+                        .iter()
+                        .all(|&b| (0x20..0x7f).contains(&b) || matches!(b, b'\t' | b'\r' | b'\n'))
+                {
+                    String::from_utf8_lossy(ascii_slice).trim().to_string()
+                } else {
+                    String::new()
+                };
+                let mut wide_units = Vec::new();
+                for pair in bytes.chunks_exact(2) {
+                    let u = u16::from_le_bytes([pair[0], pair[1]]);
+                    if u == 0 {
+                        break;
+                    }
+                    wide_units.push(u);
+                }
+                let utf16_s = if wide_units.len() >= 2
+                    && wide_units
+                        .iter()
+                        .all(|&u| (0x20..0x7f).contains(&u) || matches!(u, 0x09 | 0x0a | 0x0d))
+                {
+                    String::from_utf16_lossy(&wide_units).trim().to_string()
+                } else {
+                    String::new()
+                };
+                if !ascii_s.is_empty() {
+                    lines.push(format!("ascii: {ascii_s:?}"));
+                }
+                if !utf16_s.is_empty() && utf16_s != ascii_s {
+                    lines.push(format!("utf16le: {utf16_s:?}"));
+                }
+                let preview = &bytes[..bytes.len().min(128)];
+                let (hx, _) = format_hexdump_text(base_addr, preview, &maps);
+                if !hx.is_empty() {
+                    lines.push(hx);
+                }
+                meta["ascii"] = json!(ascii_s);
+                meta["utf16le"] = json!(utf16_s);
+            }
+            _ => {
+                let end_excl = base_addr.saturating_add(length);
+                if !maps.is_empty()
+                    && !maps
+                        .iter()
+                        .any(|&(from, to)| from < end_excl && to > base_addr)
+                {
+                    return Err(RizinError::InvalidArgument {
+                        arg: addr_hex,
+                        reason: "nothing readable is mapped there".into(),
+                    }
+                    .to_error_data());
+                }
+                let raw = self
+                    .manager
+                    .cmdj(&format!("pxj {length} @ {addr_hex}"))
+                    .await
+                    .mcp()?;
+                let bytes: Vec<u8> = raw
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_u64().map(|n| (n & 0xff) as u8))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let (hx, unmapped) = format_hexdump_text(base_addr, &bytes, &maps);
+                if unmapped > 0 {
+                    meta["unmapped_bytes"] = json!(unmapped);
+                }
+                lines.push(hx);
+
+                let bits = self
+                    .cmdj_optional("ij", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|ij| {
+                        ij.get("bin")
+                            .and_then(|b| b.get("bits"))
+                            .and_then(Value::as_u64)
+                    })
+                    .unwrap_or(64);
+                let ptr_sz = if bits >= 64 { 8usize } else { 4usize };
+                let mut words = Vec::new();
+                for (i, chunk) in bytes.chunks_exact(ptr_sz).take(8).enumerate() {
+                    let val = if ptr_sz == 8 {
+                        u64::from_le_bytes([
+                            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                            chunk[7],
+                        ])
+                    } else {
+                        u64::from(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                    };
+                    let off = i * ptr_sz;
+                    words.push(format!(
+                        "+0x{off:02x}: 0x{val:0width$x}",
+                        width = ptr_sz * 2
+                    ));
+                }
+                if !words.is_empty() {
+                    lines.push(format!("; words: {}", words.join(", ")));
+                }
+            }
+        }
+
+        let view = lines.join("\n");
+        meta["view"] = json!(view);
+        let fmt = p.format.unwrap_or(OutputFormat::Text);
+        if fmt == OutputFormat::Json {
+            return Ok(self.json_result(meta));
+        }
+        Ok(self.text_result_meta(view, meta))
+    }
+
     /// Read raw bytes (`p8`).
     #[tool(
         description = "Read raw bytes at a location (default 64) and return them encoded as \
@@ -2245,6 +2559,475 @@ impl RizinServer {
             self.manager.cmdj(&format!("/xj {hex}")).await.mcp()?,
             &p.page,
         ))
+    }
+
+    /// Unified memory search (`hex`, `value`, `string`, `crypto`, `xor`) with
+    /// UTF-16LE and containing-function/section enrichment.
+    #[tool(
+        description = "Search mapped binary memory across 5 modes: `hex` (/xj with ?/. \
+        wildcards), `value` (/v{1,2,4,8}j), `string` (ASCII or UTF-16LE, case-sensitive \
+        or insensitive), `crypto` (/cmj + ChaCha20/AES/CRC32/MD5/SHA256 constants), and \
+        `xor` (single-byte 0x01..=0xff XOR brute-force). Enriches hits with section and \
+        containing function.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn search_memory(
+        &self,
+        Parameters(p): Parameters<SearchMemoryParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mode = p.mode.as_deref().unwrap_or("hex").trim().to_lowercase();
+        if !matches!(mode.as_str(), "hex" | "value" | "string" | "crypto" | "xor") {
+            return Err(RizinError::InvalidArgument {
+                arg: mode,
+                reason: "mode must be one of 'hex', 'value', 'string', 'crypto', or 'xor'".into(),
+            }
+            .to_error_data());
+        }
+        let query = p.query.unwrap_or_default();
+        let max_hits = usize::try_from(p.max_hits.unwrap_or(50).clamp(1, 500)).unwrap_or(50);
+        let case_sensitive = p.case_sensitive.unwrap_or(false);
+        let encoding = p
+            .encoding
+            .as_deref()
+            .unwrap_or("ascii")
+            .trim()
+            .to_lowercase();
+        if !matches!(encoding.as_str(), "ascii" | "utf16le") {
+            return Err(RizinError::InvalidArgument {
+                arg: encoding,
+                reason: "encoding must be 'ascii' or 'utf16le'".into(),
+            }
+            .to_error_data());
+        }
+        let utf16le = encoding == "utf16le";
+
+        let hit_addr = |item: &Value| -> Option<u64> {
+            item.get("address")
+                .or_else(|| item.get("offset"))
+                .and_then(Value::as_u64)
+        };
+        let hit_len = |item: &Value, default: usize| -> usize {
+            item.get("size")
+                .or_else(|| item.get("len"))
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(default)
+        };
+
+        let mut hits: Vec<Value> = Vec::new();
+        let mut truncated = false;
+
+        match mode.as_str() {
+            "hex" => {
+                let compact: String = query
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .map(|c| if c == '?' { '.' } else { c })
+                    .collect();
+                if compact.is_empty()
+                    || compact.len() > 512
+                    || !compact.len().is_multiple_of(2)
+                    || !compact.chars().all(|c| c.is_ascii_hexdigit() || c == '.')
+                {
+                    return Err(RizinError::InvalidArgument {
+                        arg: query,
+                        reason: "hex query must be 2..=512 even hex nibbles or '?'/'.' wildcards"
+                            .into(),
+                    }
+                    .to_error_data());
+                }
+                let raw = self
+                    .cmdj_optional(&format!("/xj {compact}"), json!([]))
+                    .await?;
+                if let Some(arr) = raw.as_array() {
+                    truncated = arr.len() > max_hits;
+                    for item in arr.iter().take(max_hits) {
+                        let Some(off) = hit_addr(item) else {
+                            continue;
+                        };
+                        let m = item.get("data").and_then(Value::as_str).unwrap_or(&compact);
+                        hits.push(json!({
+                            "offset": off,
+                            "len": hit_len(item, compact.len() / 2),
+                            "match": m,
+                        }));
+                    }
+                }
+            }
+            "value" => {
+                let val = parse_address_u64(&query).ok_or_else(|| {
+                    RizinError::InvalidArgument {
+                        arg: query.clone(),
+                        reason: "value query must be a decimal or 0x-hex unsigned integer".into(),
+                    }
+                    .to_error_data()
+                })?;
+                let size = match p.width {
+                    Some(0) | None => {
+                        if val > u64::from(u32::MAX) {
+                            8
+                        } else {
+                            4
+                        }
+                    }
+                    Some(w @ (1 | 2 | 4 | 8)) => w,
+                    Some(other) => {
+                        return Err(RizinError::InvalidArgument {
+                            arg: other.to_string(),
+                            reason: "width must be 1, 2, 4, or 8".into(),
+                        }
+                        .to_error_data());
+                    }
+                };
+                let raw = self
+                    .cmdj_optional(&format!("/v{size}j 0x{val:x}"), json!([]))
+                    .await?;
+                if let Some(arr) = raw.as_array() {
+                    truncated = arr.len() > max_hits;
+                    for item in arr.iter().take(max_hits) {
+                        let Some(off) = hit_addr(item) else {
+                            continue;
+                        };
+                        hits.push(json!({
+                            "offset": off,
+                            "len": hit_len(item, size as usize),
+                            "match": format!("0x{val:x}"),
+                        }));
+                    }
+                }
+            }
+            "string" => {
+                if query.is_empty() || query.len() > 256 {
+                    return Err(RizinError::InvalidArgument {
+                        arg: query,
+                        reason: "string query must be 1..=256 characters".into(),
+                    }
+                    .to_error_data());
+                }
+                let encode_bytes = |s: &str| -> Vec<u8> {
+                    if utf16le {
+                        s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+                    } else {
+                        s.as_bytes().to_vec()
+                    }
+                };
+                if case_sensitive {
+                    let needle = encode_bytes(&query);
+                    let hex = to_hex(&needle);
+                    let raw = self.cmdj_optional(&format!("/xj {hex}"), json!([])).await?;
+                    if let Some(arr) = raw.as_array() {
+                        truncated = arr.len() > max_hits;
+                        for item in arr.iter().take(max_hits) {
+                            let Some(off) = hit_addr(item) else {
+                                continue;
+                            };
+                            hits.push(json!({
+                                "offset": off,
+                                "len": hit_len(item, needle.len()),
+                                "match": query,
+                            }));
+                        }
+                    }
+                } else {
+                    let simple = query.chars().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(
+                                c,
+                                '_' | '.'
+                                    | ':'
+                                    | '/'
+                                    | '-'
+                                    | '?'
+                                    | '='
+                                    | '&'
+                                    | '%'
+                                    | '+'
+                                    | '@'
+                                    | ' '
+                            )
+                    });
+                    let mut used_zj = false;
+                    if simple {
+                        let q = quote_arg(&query).mcp()?;
+                        if let Ok(Value::Array(arr)) =
+                            self.manager.cmdj(&format!("/zj {q} li {encoding}")).await
+                        {
+                            used_zj = true;
+                            truncated = arr.len() > max_hits;
+                            let def_len = query.len() * if utf16le { 2 } else { 1 };
+                            for item in arr.iter().take(max_hits) {
+                                let Some(off) = hit_addr(item) else {
+                                    continue;
+                                };
+                                let m = item.get("data").and_then(Value::as_str).unwrap_or(&query);
+                                hits.push(json!({
+                                    "offset": off,
+                                    "len": hit_len(item, def_len),
+                                    "match": m,
+                                }));
+                            }
+                        }
+                    }
+                    if !used_zj {
+                        let needle = encode_bytes(&query.to_ascii_lowercase());
+                        let nlen = needle.len();
+                        let segments = self.read_mapped_segments(4 * 1024 * 1024).await;
+                        'scan: for (seg_base, seg_name, seg_bytes) in segments {
+                            if seg_bytes.len() < nlen {
+                                continue;
+                            }
+                            let hay: Vec<u8> =
+                                seg_bytes.iter().map(u8::to_ascii_lowercase).collect();
+                            let mut pos = 0usize;
+                            while pos + nlen <= hay.len() {
+                                if let Some(rel) = hay[pos..]
+                                    .windows(nlen)
+                                    .position(|w| w == needle.as_slice())
+                                {
+                                    let idx = pos + rel;
+                                    if hits.len() >= max_hits {
+                                        truncated = true;
+                                        break 'scan;
+                                    }
+                                    let raw_slice = &seg_bytes[idx..idx + nlen];
+                                    let decoded = if utf16le {
+                                        let units: Vec<u16> = raw_slice
+                                            .chunks_exact(2)
+                                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                            .collect();
+                                        String::from_utf16_lossy(&units)
+                                    } else {
+                                        String::from_utf8_lossy(raw_slice).into_owned()
+                                    };
+                                    hits.push(json!({
+                                        "offset": seg_base.saturating_add(idx as u64),
+                                        "len": nlen,
+                                        "section": seg_name,
+                                        "match": decoded,
+                                    }));
+                                    pos = idx + 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "crypto" => {
+                let mut seen = std::collections::BTreeSet::new();
+                if let Ok(Value::Array(arr)) = self.cmdj_optional("/cmj", json!([])).await {
+                    for item in arr {
+                        let Some(off) = hit_addr(&item) else {
+                            continue;
+                        };
+                        let label = item
+                            .get("data")
+                            .or_else(|| item.get("detail"))
+                            .or_else(|| item.get("type"))
+                            .or_else(|| item.get("flag"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("crypto")
+                            .to_string();
+                        if !seen.insert((off, label.clone())) {
+                            continue;
+                        }
+                        if hits.len() >= max_hits {
+                            truncated = true;
+                            break;
+                        }
+                        hits.push(json!({
+                            "offset": off,
+                            "len": hit_len(&item, 0),
+                            "match": label,
+                        }));
+                    }
+                }
+                for (label, pat_hex) in CRYPTO_CONSTANT_PATTERNS {
+                    if hits.len() >= max_hits {
+                        truncated = true;
+                        break;
+                    }
+                    if let Ok(Value::Array(arr)) = self
+                        .cmdj_optional(&format!("/xj {pat_hex}"), json!([]))
+                        .await
+                    {
+                        for item in arr {
+                            let Some(off) = hit_addr(&item) else {
+                                continue;
+                            };
+                            if !seen.insert((off, (*label).to_string())) {
+                                continue;
+                            }
+                            if hits.len() >= max_hits {
+                                truncated = true;
+                                break;
+                            }
+                            hits.push(json!({
+                                "offset": off,
+                                "len": hit_len(&item, pat_hex.len() / 2),
+                                "match": label,
+                            }));
+                        }
+                    }
+                }
+            }
+            "xor" => {
+                if query.len() < 4 || query.len() > 128 {
+                    return Err(RizinError::InvalidArgument {
+                        arg: query,
+                        reason: "xor query length must be 4..=128 characters".into(),
+                    }
+                    .to_error_data());
+                }
+                let needle: Vec<u8> = if utf16le {
+                    query.encode_utf16().flat_map(u16::to_le_bytes).collect()
+                } else {
+                    query.as_bytes().to_vec()
+                };
+                let segments = self.read_mapped_segments(4 * 1024 * 1024).await;
+                let (xor_hits, xor_trunc) =
+                    scan_xor_single_byte(&segments, &needle, utf16le, max_hits);
+                hits = xor_hits;
+                truncated = xor_trunc;
+            }
+            _ => unreachable!(),
+        }
+
+        self.enrich_search_hits(&mut hits).await;
+        let summary = json!({
+            "mode": mode,
+            "query": query,
+            "hit_count": hits.len(),
+            "truncated": truncated,
+            "hits": hits,
+        });
+        let fmt = p.format.unwrap_or(self.manager.config().default_format);
+        if fmt == OutputFormat::Text {
+            let text = format_search_memory_text(
+                &mode,
+                &query,
+                summary["hits"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+                truncated,
+            );
+            return Ok(self.text_result_meta(text, summary));
+        }
+        Ok(self.json_result(summary))
+    }
+
+    async fn read_mapped_segments(&self, max_total_bytes: usize) -> Vec<(u64, String, Vec<u8>)> {
+        let Ok(Value::Array(maps)) = self.cmdj_optional("omlj", json!([])).await else {
+            return Vec::new();
+        };
+        let mut segments = Vec::new();
+        let mut budget = max_total_bytes.max(1024);
+        const CHUNK: usize = 32 * 1024;
+        for m in maps {
+            if budget == 0 {
+                break;
+            }
+            let Some(from) = m.get("from").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(to) = m.get("to").and_then(Value::as_u64) else {
+                continue;
+            };
+            if to <= from {
+                continue;
+            }
+            let name = m
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let seg_len = usize::try_from(to - from).unwrap_or(budget).min(budget);
+            let mut buf = Vec::with_capacity(seg_len);
+            let mut off = 0usize;
+            while off < seg_len {
+                let take = (seg_len - off).min(CHUNK);
+                let addr = from.saturating_add(off as u64);
+                let Ok(raw_hex) = self.manager.cmd(&format!("p8 {take} @ 0x{addr:x}")).await else {
+                    break;
+                };
+                let Ok(chunk) = parse_hex_bytes(raw_hex.trim()) else {
+                    break;
+                };
+                if chunk.is_empty() {
+                    break;
+                }
+                let got = chunk.len();
+                buf.extend_from_slice(&chunk);
+                if got < take {
+                    break;
+                }
+                off += got;
+            }
+            if !buf.is_empty() {
+                budget = budget.saturating_sub(buf.len());
+                segments.push((from, name, buf));
+            }
+        }
+        segments
+    }
+
+    async fn enrich_search_hits(&self, hits: &mut [Value]) {
+        if hits.is_empty() {
+            return;
+        }
+        let mut funcs: Vec<(u64, u64, String)> = match self.cmdj_optional("aflj", json!([])).await {
+            Ok(Value::Array(arr)) => arr
+                .into_iter()
+                .filter_map(|f| {
+                    let start = f.get("offset")?.as_u64()?;
+                    let size = f.get("size").and_then(Value::as_u64).unwrap_or(0);
+                    let name = f
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    Some((start, start.saturating_add(size.max(1)), name))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        funcs.sort_by_key(|(s, _, _)| *s);
+
+        let maps: Vec<(u64, u64, String)> = match self.cmdj_optional("omlj", json!([])).await {
+            Ok(Value::Array(arr)) => arr
+                .into_iter()
+                .filter_map(|m| {
+                    let from = m.get("from")?.as_u64()?;
+                    let to = m.get("to")?.as_u64()?;
+                    let name = m
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    Some((from, to, name))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        for hit in hits {
+            let Some(off) = hit.get("offset").and_then(Value::as_u64) else {
+                continue;
+            };
+            if let Some(obj) = hit.as_object_mut() {
+                obj.insert("addr".into(), json!(format!("0x{off:x}")));
+                if !obj.contains_key("section")
+                    && let Some((_, _, sec)) =
+                        maps.iter().find(|(lo, hi, _)| off >= *lo && off < *hi)
+                    && !sec.is_empty()
+                {
+                    obj.insert("section".into(), json!(sec));
+                }
+                if let Some((f_addr, f_name)) = lookup_containing_function(off, &funcs) {
+                    obj.insert("func_addr".into(), json!(format!("0x{f_addr:x}")));
+                    obj.insert("func_name".into(), json!(f_name));
+                }
+            }
+        }
     }
 
     // --- Annotation (guarded by --allow-write) ----------------------------

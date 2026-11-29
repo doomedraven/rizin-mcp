@@ -495,6 +495,176 @@ pub fn build_triage_summary_from_json(
     })
 }
 
+/// Validate a C type/struct name for Rizin's `tp <type> @ <addr>`.
+///
+/// # Errors
+/// Returns [`RizinError::InvalidArgument`] for empty, overly long, or
+/// disallowed characters.
+pub fn validate_type_name(name: &str) -> Result<String, RizinError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '*' | '[' | ']' | ' '))
+    {
+        return Err(RizinError::InvalidArgument {
+            arg: name.to_string(),
+            reason: "struct_type must be a valid C type identifier".into(),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Well-known cryptographic constants scanned alongside `/cmj` by
+/// `search_memory(mode="crypto")`.
+pub const CRYPTO_CONSTANT_PATTERNS: &[(&str, &str)] = &[
+    ("chacha20_sigma", "657870616e642033322d62797465206b"),
+    ("chacha20_tau", "657870616e642031362d62797465206b"),
+    ("aes_sbox", "637c777bf26b6fc53001672bfed7ab76"),
+    ("aes_inv_sbox", "52096ad53036a538bf40a39e81f3d7fb"),
+    ("crc32_poly_le", "2083b8ed"),
+    ("md5_sha1_iv", "0123456789abcdef"),
+    ("sha256_k0_k1", "982f8a4291443771"),
+];
+
+/// Binary-search sorted `(start, end_excl, name)` function intervals to find
+/// the function containing `addr`.
+pub fn lookup_containing_function(addr: u64, funcs: &[(u64, u64, String)]) -> Option<(u64, &str)> {
+    if funcs.is_empty() {
+        return None;
+    }
+    let mut idx = funcs.partition_point(|(start, _, _)| *start <= addr);
+    while idx > 0 {
+        idx -= 1;
+        let (start, end, ref name) = funcs[idx];
+        if addr >= start && addr < end {
+            return Some((start, name.as_str()));
+        }
+        if addr.saturating_sub(start) > 0x0100_0000 {
+            break;
+        }
+    }
+    None
+}
+
+/// Brute-force single-byte XOR keys `0x01..=0xff` across mapped memory segments
+/// looking for `needle` (ASCII/UTF-8 or UTF-16LE bytes).
+pub fn scan_xor_single_byte(
+    segments: &[(u64, String, Vec<u8>)],
+    needle: &[u8],
+    utf16le: bool,
+    max_hits: usize,
+) -> (Vec<Value>, bool) {
+    let mut hits = Vec::new();
+    let mut truncated = false;
+    if needle.is_empty() || max_hits == 0 {
+        return (hits, false);
+    }
+
+    'outer: for key in 1u8..=255u8 {
+        let xored: Vec<u8> = needle.iter().map(|&b| b ^ key).collect();
+        let nlen = xored.len();
+        for (seg_base, seg_name, seg_bytes) in segments {
+            if seg_bytes.len() < nlen {
+                continue;
+            }
+            let mut pos = 0usize;
+            while pos + nlen <= seg_bytes.len() {
+                if let Some(rel) = seg_bytes[pos..]
+                    .windows(nlen)
+                    .position(|w| w == xored.as_slice())
+                {
+                    let idx = pos + rel;
+                    if hits.len() >= max_hits {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    let win_lo = idx.saturating_sub(8);
+                    let win_hi = (idx + nlen + 32).min(seg_bytes.len());
+                    let dec: Vec<u8> = seg_bytes[win_lo..win_hi].iter().map(|&b| b ^ key).collect();
+                    let raw_preview = if utf16le {
+                        let units: Vec<u16> = dec
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        String::from_utf16_lossy(&units)
+                    } else {
+                        dec.iter().map(|&b| b as char).collect()
+                    };
+                    let preview: String = raw_preview
+                        .chars()
+                        .map(|ch| if (' '..='~').contains(&ch) { ch } else { '.' })
+                        .collect();
+                    hits.push(serde_json::json!({
+                        "offset": seg_base.saturating_add(idx as u64),
+                        "len": nlen,
+                        "xor_key": format!("0x{key:02x}"),
+                        "section": seg_name,
+                        "match": preview,
+                    }));
+                    pos = idx + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    (hits, truncated)
+}
+
+/// Format enriched `search_memory` hits as compact multi-line text.
+pub fn format_search_memory_text(
+    mode: &str,
+    query: &str,
+    hits: &[Value],
+    truncated: bool,
+) -> String {
+    let mut lines = Vec::with_capacity(hits.len() + 1);
+    let q_part = if query.is_empty() {
+        String::new()
+    } else {
+        format!(" query={query:?}")
+    };
+    lines.push(format!(
+        "# search_memory mode={mode}{q_part} ({} hits, truncated={truncated})",
+        hits.len()
+    ));
+    for h in hits {
+        let addr = h
+            .get("addr")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                h.get("offset")
+                    .and_then(Value::as_u64)
+                    .map(|o| format!("0x{o:x}"))
+            })
+            .unwrap_or_else(|| "0x0".into());
+        let mut parts = vec![addr];
+        if let Some(k) = h.get("xor_key").and_then(Value::as_str) {
+            parts.push(format!("key={k}"));
+        }
+        if let Some(f) = h.get("func_name").and_then(Value::as_str)
+            && !f.is_empty()
+        {
+            parts.push(format!("in={f}"));
+        }
+        if let Some(sec) = h.get("section").and_then(Value::as_str)
+            && !sec.is_empty()
+        {
+            parts.push(format!("sec={sec}"));
+        }
+        if let Some(m) = h.get("match").and_then(Value::as_str)
+            && !m.is_empty()
+        {
+            parts.push(m.to_string());
+        }
+        lines.push(parts.join(" | "));
+    }
+    lines.join("\n")
+}
+
 /// Collapse runs of whitespace into single spaces and trim.
 fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -1534,6 +1704,37 @@ mod tests {
         assert_eq!(
             card["suspicious_imports"],
             serde_json::json!(["kernel32.dll!VirtualAlloc"])
+        );
+    }
+
+    #[test]
+    fn xor_scan_and_containing_function_lookup() {
+        assert_eq!(validate_type_name("struct foo_t").unwrap(), "struct foo_t");
+        assert!(validate_type_name("foo; !sh").is_err());
+
+        let key = 0x5Au8;
+        let plain = b"xxHELLO_WORLDyy";
+        let enc: Vec<u8> = plain.iter().map(|&b| b ^ key).collect();
+        let segs = vec![(0x401000u64, ".rdata".to_string(), enc)];
+        let (hits, trunc) = scan_xor_single_byte(&segs, b"HELLO_WORLD", false, 10);
+        assert!(!trunc);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["offset"], 0x401002);
+        assert_eq!(hits[0]["xor_key"], "0x5a");
+        assert!(hits[0]["match"].as_str().unwrap().contains("HELLO_WORLD"));
+
+        let funcs = vec![
+            (0x1000, 0x1050, "fn_a".into()),
+            (0x2000, 0x2200, "fn_b".into()),
+        ];
+        assert_eq!(
+            lookup_containing_function(0x1020, &funcs),
+            Some((0x1000, "fn_a"))
+        );
+        assert_eq!(lookup_containing_function(0x1050, &funcs), None);
+        assert_eq!(
+            lookup_containing_function(0x21ff, &funcs),
+            Some((0x2000, "fn_b"))
         );
     }
 }

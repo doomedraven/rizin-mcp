@@ -2094,3 +2094,143 @@ async fn shellcode_triage_and_batch_tools() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn view_memory_and_search_memory_modes() {
+    // Synthetic blob containing:
+    //  - 0x00: x86-64 `push rbp; mov rbp, rsp; nop; pop rbp; ret`
+    //  - 0x10: ASCII string "BENIGN_FIND_ME\0"
+    //  - 0x20: UTF-16LE "WIDE_TAG\0"
+    //  - 0x40: XOR-0x5A encoded "SECRET_XOR_STR"
+    //  - 0x60: ChaCha20 sigma "expand 32-byte k"
+    //  - 0x80: 4-byte LE immediate 0x1337c0de
+    let mut blob = vec![0u8; 0x100];
+    blob[0x00..0x07].copy_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x90, 0x5d, 0xc3]);
+    blob[0x10..0x1f].copy_from_slice(b"BENIGN_FIND_ME\0");
+    let wide: Vec<u8> = "WIDE_TAG\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    blob[0x20..0x20 + wide.len()].copy_from_slice(&wide);
+    for (i, b) in b"SECRET_XOR_STR".iter().enumerate() {
+        blob[0x40 + i] = b ^ 0x5A;
+    }
+    blob[0x60..0x70].copy_from_slice(b"expand 32-byte k");
+    blob[0x80..0x84].copy_from_slice(&0x1337_c0deu32.to_le_bytes());
+
+    let hex_blob: String = blob.iter().map(|b| format!("{b:02x}")).collect();
+
+    for t in transports() {
+        let s = Session::start(t, |_| {}).await;
+        s.ok(
+            "open_data",
+            json!({
+                "data": hex_blob,
+                "encoding": "hex",
+                "name": "search_fixture.bin",
+                "arch": "x86",
+                "bits": 64,
+                "base_addr": "0x100000"
+            }),
+        )
+        .await;
+
+        // view_memory: code, data, strings modes.
+        let vm_code = s
+            .ok(
+                "view_memory",
+                json!({ "at": "0x100000", "length": 4, "mode": "code" }),
+            )
+            .await;
+        assert_eq!(vm_code["mode"], "code", "{t:?}: {vm_code}");
+        assert!(
+            vm_code["view"].as_str().unwrap().contains("push rbp"),
+            "{t:?}: {vm_code}"
+        );
+
+        let vm_data = s
+            .ok(
+                "view_memory",
+                json!({ "at": "0x100080", "length": 16, "mode": "data" }),
+            )
+            .await;
+        assert_eq!(vm_data["mode"], "data", "{t:?}: {vm_data}");
+        assert!(
+            vm_data["view"].as_str().unwrap().contains("; words:"),
+            "{t:?}: {vm_data}"
+        );
+
+        let vm_str = s
+            .ok(
+                "view_memory",
+                json!({ "at": "0x100010", "length": 32, "mode": "strings" }),
+            )
+            .await;
+        assert_eq!(vm_str["ascii"], "BENIGN_FIND_ME", "{t:?}: {vm_str}");
+
+        let vm_wide = s
+            .ok(
+                "view_memory",
+                json!({ "at": "0x100020", "length": 32, "mode": "strings" }),
+            )
+            .await;
+        assert_eq!(vm_wide["utf16le"], "WIDE_TAG", "{t:?}: {vm_wide}");
+
+        // search_memory: hex, value, string (ASCII + UTF-16LE), crypto, xor.
+        let h_hex = s
+            .ok(
+                "search_memory",
+                json!({ "query": "55 48 ?? e5", "mode": "hex" }),
+            )
+            .await;
+        assert_eq!(h_hex["hits"][0]["addr"], "0x100000", "{t:?}: {h_hex}");
+
+        let h_val = s
+            .ok(
+                "search_memory",
+                json!({ "query": "0x1337c0de", "mode": "value", "width": 4 }),
+            )
+            .await;
+        assert_eq!(h_val["hits"][0]["addr"], "0x100080", "{t:?}: {h_val}");
+
+        let h_str = s
+            .ok(
+                "search_memory",
+                json!({ "query": "benign_find_me", "mode": "string", "case_sensitive": false }),
+            )
+            .await;
+        assert_eq!(h_str["hits"][0]["addr"], "0x100010", "{t:?}: {h_str}");
+
+        let h_wide = s
+            .ok(
+                "search_memory",
+                json!({ "query": "WIDE_TAG", "mode": "string", "case_sensitive": true, "encoding": "utf16le" }),
+            )
+            .await;
+        assert_eq!(h_wide["hits"][0]["addr"], "0x100020", "{t:?}: {h_wide}");
+
+        let h_crypto = s
+            .ok(
+                "search_memory",
+                json!({ "mode": "crypto", "format": "text" }),
+            )
+            .await;
+        assert!(
+            h_crypto["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["match"] == "chacha20_sigma" && h["addr"] == "0x100060"),
+            "{t:?}: {h_crypto}"
+        );
+
+        let h_xor = s
+            .ok(
+                "search_memory",
+                json!({ "query": "SECRET_XOR_STR", "mode": "xor", "format": "text" }),
+            )
+            .await;
+        assert_eq!(h_xor["hits"][0]["addr"], "0x100040", "{t:?}: {h_xor}");
+        assert_eq!(h_xor["hits"][0]["xor_key"], "0x5a", "{t:?}: {h_xor}");
+    }
+}
