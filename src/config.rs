@@ -69,6 +69,20 @@ pub enum OutputFormat {
     Text,
 }
 
+/// Tool catalog profile controlling which tools are advertised in `tools/list`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolProfile {
+    /// Advertise all tools permitted by enabled capabilities (default).
+    #[default]
+    Full,
+    /// Advertise only the compact 16-tool agentic core set (session lifecycle,
+    /// SQLite mirror, decompile/batch, disasm, hexdump, view/search memory,
+    /// annotate_batch, execute_python, reference, raw command/batch) to reduce
+    /// `tools/list` schema token overhead.
+    Core,
+}
+
 /// Which backend the server uses to talk to Rizin.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Transport {
@@ -146,6 +160,11 @@ pub struct ServerConfig {
     /// Default output format for `disassemble`, `disassemble_function`, and
     /// `hexdump` when the tool call omits `format`.
     pub default_format: OutputFormat,
+    /// Tool catalog profile (`full` default, or `core` for a compact 16-tool
+    /// schema surface).
+    pub tool_profile: ToolProfile,
+    /// Explicit tool names removed from `tools/list` and refused if called.
+    pub disabled_tools: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -170,6 +189,8 @@ impl Default for ServerConfig {
             max_sessions: 8,
             rizinrc: None,
             default_format: OutputFormat::Json,
+            tool_profile: ToolProfile::Full,
+            disabled_tools: Vec::new(),
         }
     }
 }

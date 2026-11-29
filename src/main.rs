@@ -10,7 +10,7 @@ use std::time::Duration;
 use clap::{Parser, ValueEnum};
 use rmcp::{ServiceExt, transport::stdio};
 
-use rizin_mcp::config::{OutputFormat, ServerConfig, Transport};
+use rizin_mcp::config::{OutputFormat, ServerConfig, ToolProfile, Transport};
 use rizin_mcp::server::RizinServer;
 use rizin_mcp::session::AnalysisLevel;
 
@@ -106,6 +106,15 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = OutputFormatArg::Json)]
     default_format: OutputFormatArg,
 
+    /// Tool catalog profile: `full` (default, all enabled tools) or `core`
+    /// (compact 16-tool agentic set reducing `tools/list` schema size).
+    #[arg(long, value_enum, default_value_t = ToolProfileArg::Full)]
+    tool_profile: ToolProfileArg,
+
+    /// Hide and refuse a specific tool name (repeatable).
+    #[arg(long = "disable-tool", value_name = "NAME")]
+    disabled_tools: Vec<String>,
+
     /// MCP client transport: `stdio` (default) or `http` (Streamable HTTP with
     /// SSE streaming; requires the `http` Cargo feature).
     #[arg(long, value_enum, default_value_t = McpTransportArg::Stdio)]
@@ -187,6 +196,22 @@ impl From<OutputFormatArg> for OutputFormat {
     }
 }
 
+/// Clap-facing mirror of [`ToolProfile`].
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ToolProfileArg {
+    Full,
+    Core,
+}
+
+impl From<ToolProfileArg> for ToolProfile {
+    fn from(p: ToolProfileArg) -> Self {
+        match p {
+            ToolProfileArg::Full => ToolProfile::Full,
+            ToolProfileArg::Core => ToolProfile::Core,
+        }
+    }
+}
+
 /// Clap-facing mirror of [`Transport`].
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum TransportArg {
@@ -262,6 +287,8 @@ async fn main() -> anyhow::Result<()> {
         max_sessions: cli.max_sessions.max(1),
         rizinrc,
         default_format: cli.default_format.into(),
+        tool_profile: cli.tool_profile.into(),
+        disabled_tools: cli.disabled_tools.clone(),
         ..Default::default()
     };
 

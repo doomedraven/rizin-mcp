@@ -18,14 +18,14 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use rmcp::{prompt, prompt_handler, prompt_router, tool, tool_handler, tool_router};
 use serde_json::{Value, json};
 
-use crate::config::{OutputFormat, ServerConfig, Transport};
+use crate::config::{OutputFormat, ServerConfig, ToolProfile, Transport};
 use crate::error::{IntoMcp, RizinError};
 use crate::output::{Page, paginate, truncate_text};
 use crate::params::*;
 use crate::session::{AnalysisLevel, OpenOptions, SessionManager};
 use crate::status::CmdStatus;
 use crate::util::{
-    CRYPTO_CONSTANT_PATTERNS, at_suffix, clamp_count, extract_io_map_ranges,
+    CRYPTO_CONSTANT_PATTERNS, at_suffix, clamp_count, extract_io_map_ranges, filter_script_line,
     format_decompile_annotated, format_decompile_lines, format_disasm_ops_text,
     format_hexdump_text, format_search_memory_text, gadget_matches_exactly,
     lookup_containing_function, parse_address_u64, parse_hex_bytes, parse_instructions,
@@ -138,6 +138,28 @@ pub const DEBUG_TOOLS: &[&str] = &[
 /// The Python REPL tool, offered only with `--allow-python`.
 pub const PYTHON_TOOLS: &[&str] = &["execute_python"];
 
+/// Compact 16-tool core catalog selected by `--tool-profile core` (still
+/// subject to capability gates such as `--allow-write`, `--allow-python`,
+/// `--no-raw`, and the `sqlite` Cargo feature).
+pub const CORE_TOOLS: &[&str] = &[
+    "open_file",
+    "list_sessions",
+    "save_project",
+    "close_file",
+    "sql_query",
+    "decompile",
+    "decompile_batch",
+    "disassemble_function",
+    "hexdump",
+    "view_memory",
+    "search_memory",
+    "annotate_batch",
+    "execute_python",
+    "reference",
+    "command",
+    "command_batch",
+];
+
 /// A Model Context Protocol server backed by a Rizin session pool.
 #[derive(Clone)]
 pub struct RizinServer {
@@ -202,6 +224,23 @@ impl RizinServer {
         }
         #[cfg(not(feature = "sqlite"))]
         router.remove_route("sql_query");
+        if config.tool_profile == ToolProfile::Core {
+            let to_remove: Vec<String> = router
+                .list_all()
+                .into_iter()
+                .map(|t| t.name.into_owned())
+                .filter(|name| !CORE_TOOLS.contains(&name.as_str()))
+                .collect();
+            for name in to_remove {
+                router.remove_route(&name);
+            }
+        }
+        for name in &config.disabled_tools {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                router.remove_route(trimmed);
+            }
+        }
         let listed_tools: Vec<Tool> = router
             .list_all()
             .into_iter()
@@ -229,7 +268,7 @@ impl RizinServer {
         }
         let value = as_structured(value);
         let size = serde_json::to_string(&value).map_or(0, |s| s.len());
-        let max = self.manager.config().max_output_bytes;
+        let max = self.manager.effective_max_output_bytes();
         if size > max {
             return CallToolResult::error(vec![ContentBlock::text(format!(
                 "the result is {size} bytes, over the {max}-byte output limit; \
@@ -272,20 +311,21 @@ impl RizinServer {
         structured_result(paginate(
             items,
             page,
-            self.manager.config().max_output_bytes,
+            self.manager.effective_max_output_bytes(),
         ))
     }
 
     /// Build a plain-text tool result within the output ceiling.
     fn text_result(&self, text: impl Into<String>) -> CallToolResult {
-        let (text, _) = truncate_text(text.into(), self.manager.config().max_output_bytes);
+        let (text, _) = truncate_text(text.into(), self.manager.effective_max_output_bytes());
         CallToolResult::success(vec![ContentBlock::text(text)])
     }
 
     /// Build a tool result whose body is plain text (e.g. decompiled code, kept
     /// pristine for reading) but which also carries structured metadata.
     fn text_result_meta(&self, text: impl Into<String>, meta: Value) -> CallToolResult {
-        let (text, truncated) = truncate_text(text.into(), self.manager.config().max_output_bytes);
+        let (text, truncated) =
+            truncate_text(text.into(), self.manager.effective_max_output_bytes());
         let mut meta = as_structured(meta);
         if truncated {
             meta["truncated"] = json!(true);
@@ -774,6 +814,12 @@ impl RizinServer {
                 }
                 Ok((val, false))
             }
+            "decompile_batch" => {
+                let p: DecompileBatchParams =
+                    serde_json::from_value(args).map_err(|e| e.to_string())?;
+                let res = self.decompile_batch(Parameters(p)).await.map_err(err_str)?;
+                Ok((extract(res)?, false))
+            }
             "disassemble" => {
                 let p: DisasmParams = serde_json::from_value(args).map_err(|e| e.to_string())?;
                 let res = self.disassemble(Parameters(p)).await.map_err(err_str)?;
@@ -782,6 +828,12 @@ impl RizinServer {
             "hexdump" => {
                 let p: HexdumpParams = serde_json::from_value(args).map_err(|e| e.to_string())?;
                 let res = self.hexdump(Parameters(p)).await.map_err(err_str)?;
+                Ok((extract(res)?, false))
+            }
+            "view_memory" => {
+                let p: ViewMemoryParams =
+                    serde_json::from_value(args).map_err(|e| e.to_string())?;
+                let res = self.view_memory(Parameters(p)).await.map_err(err_str)?;
                 Ok((extract(res)?, false))
             }
             "search_memory" => {
@@ -958,6 +1010,7 @@ impl RizinServer {
                     analysis,
                     write: p.write.unwrap_or(false),
                     project: p.project,
+                    journal_path: p.journal_path,
                     new_session: p.new_session.unwrap_or(false),
                     reuse: p.reuse.unwrap_or(false),
                     client_id: p.client_id,
@@ -1413,8 +1466,7 @@ impl RizinServer {
             }
             let budget = self
                 .manager
-                .config()
-                .max_output_bytes
+                .effective_max_output_bytes()
                 .saturating_sub(out.detail().len());
             let (output, _) = truncate_text(out.output, budget);
             let mut content = Vec::new();
@@ -3771,45 +3823,11 @@ impl RizinServer {
             })?;
             let allow_raw = self.manager.config().allow_raw;
             for line in content.lines() {
-                let s = line.trim();
-                if s.is_empty() || s.starts_with('#') {
-                    continue;
+                match filter_script_line(line, allow_raw) {
+                    Ok(Some(cmd)) => cmds.push(cmd.to_string()),
+                    Ok(None) => {}
+                    Err(e) => errors.push(e.to_string()),
                 }
-                let head = s.split_whitespace().next().unwrap_or("");
-                if matches!(head, "Ps" | "Po" | "q" | "q!" | "quit") {
-                    continue;
-                }
-                if !allow_raw {
-                    let allowed_head = matches!(
-                        head,
-                        "afn"
-                            | "afvn"
-                            | "afs"
-                            | "CC"
-                            | "CCu"
-                            | "CC-"
-                            | "f"
-                            | "f+"
-                            | "f-"
-                            | "fs"
-                            | "s"
-                            | "af"
-                            | "td"
-                            | "tl"
-                    );
-                    let has_meta = s.contains('!')
-                        || s.contains("$(")
-                        || s.contains('`')
-                        || s.contains(';')
-                        || s.contains('|')
-                        || s.contains('>')
-                        || s.contains('<');
-                    if !allowed_head || has_meta {
-                        errors.push(format!("script line blocked under --no-raw: {s}"));
-                        continue;
-                    }
-                }
-                cmds.push(s.to_string());
             }
         }
 
@@ -5019,13 +5037,75 @@ impl ServerHandler for RizinServer {
             None
         };
 
-        let cancel = Some(context.ct.clone());
-        self.manager
-            .scope_request(session_id, cancel, async move {
+        let mut per_call_timeout_secs: Option<u64> = None;
+        let mut per_call_max_output: Option<usize> = None;
+        if let Some(args) = request.arguments.as_mut() {
+            if let Some(v) = args.remove("timeout_secs")
+                && !v.is_null()
+            {
+                let secs = v.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+                    RizinError::InvalidArgument {
+                        arg: "timeout_secs".into(),
+                        reason: "must be a positive integer".into(),
+                    }
+                    .to_error_data()
+                })?;
+                let cap = self.manager.config().command_timeout.as_secs().max(1);
+                per_call_timeout_secs = Some(secs.min(cap));
+            }
+            if let Some(v) = args.remove("max_output_bytes")
+                && !v.is_null()
+            {
+                let bytes = v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n >= 256)
+                    .ok_or_else(|| {
+                        RizinError::InvalidArgument {
+                            arg: "max_output_bytes".into(),
+                            reason: "must be an integer >= 256".into(),
+                        }
+                        .to_error_data()
+                    })?;
+                per_call_max_output = Some(bytes);
+            }
+        }
+
+        let parent_ct = context.ct.clone();
+        let call_ct = parent_ct.child_token();
+        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timer_handle = per_call_timeout_secs.map(|secs| {
+            let ct = call_ct.clone();
+            let flag = timed_out.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                ct.cancel();
+            })
+        });
+        let tool_name = request.name.to_string();
+        let res = self
+            .manager
+            .scope_request_with_limits(session_id, Some(call_ct), per_call_max_output, async move {
                 let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
                 self.tool_router.call(tcc).await
             })
-            .await
+            .await;
+        if let Some(h) = timer_handle {
+            h.abort();
+        }
+        if timed_out.load(std::sync::atomic::Ordering::Relaxed)
+            && !parent_ct.is_cancelled()
+            && let Err(ref e) = res
+            && e.code == crate::error::REQUEST_CANCELLED
+        {
+            return Err(RizinError::CommandTimeout {
+                cmd: tool_name,
+                secs: per_call_timeout_secs.unwrap_or(1),
+            }
+            .to_error_data());
+        }
+        res
     }
 
     async fn list_resources(
@@ -5553,5 +5633,47 @@ mod tests {
             split_resource_uri("rizin://disasm/main?foo=1&session_id=s7"),
             ("rizin://disasm/main", Some("s7".into()))
         );
+    }
+
+    #[test]
+    fn tool_profile_core_and_disabled_tools_shrink_catalog() {
+        let full = RizinServer::new(ServerConfig {
+            allow_raw: true,
+            allow_write: true,
+            allow_python: true,
+            ..Default::default()
+        });
+        let core = RizinServer::new(ServerConfig {
+            allow_raw: true,
+            allow_write: true,
+            allow_python: true,
+            tool_profile: ToolProfile::Core,
+            ..Default::default()
+        });
+        let full_bytes = serde_json::to_string(&*full.listed_tools).unwrap().len();
+        let core_bytes = serde_json::to_string(&*core.listed_tools).unwrap().len();
+        assert!(core.listed_tools.len() <= CORE_TOOLS.len());
+        assert!(
+            core_bytes * 2 < full_bytes,
+            "expected core schema ({core_bytes} B) to be <50% of full ({full_bytes} B)"
+        );
+        assert!(core.get_tool("open_file").is_some());
+        assert!(core.get_tool("execute_python").is_some());
+        assert!(core.get_tool("search_rop").is_none());
+
+        // Capability gates still apply under core profile.
+        let core_ro = RizinServer::new(ServerConfig {
+            allow_raw: false,
+            allow_write: false,
+            allow_python: false,
+            tool_profile: ToolProfile::Core,
+            disabled_tools: vec!["hexdump".into()],
+            ..Default::default()
+        });
+        assert!(core_ro.get_tool("annotate_batch").is_none());
+        assert!(core_ro.get_tool("execute_python").is_none());
+        assert!(core_ro.get_tool("command").is_none());
+        assert!(core_ro.get_tool("hexdump").is_none());
+        assert!(core_ro.get_tool("open_file").is_some());
     }
 }

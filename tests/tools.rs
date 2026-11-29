@@ -2486,3 +2486,160 @@ async fn python_repl_and_skill_resource() {
 
     let _ = std::fs::remove_file(&skill_path);
 }
+
+#[tokio::test]
+async fn tool_profiles_journal_and_repl_parity() {
+    use rizin_mcp::config::ToolProfile;
+
+    let has_python = std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let journal =
+        std::env::temp_dir().join(format!("rizin-mcp-journal-test-{}.rz", std::process::id()));
+
+    for t in transports() {
+        let _ = std::fs::remove_file(&journal);
+
+        // 1. Core profile + --disable-tool shrink tools/list dramatically.
+        let core = Session::start(t, |c| {
+            c.allow_write = true;
+            c.allow_python = true;
+            c.tool_profile = ToolProfile::Core;
+            c.disabled_tools = vec!["hexdump".into()];
+        })
+        .await;
+        let listed = core.client.list_all_tools().await.expect("list_all_tools");
+        let names: Vec<&str> = listed.iter().map(|tool| tool.name.as_ref()).collect();
+        assert!(
+            names.len() <= 15,
+            "{t:?}: expected <= 15 core tools, got {names:?}"
+        );
+        assert!(names.contains(&"open_file"), "{t:?}: {names:?}");
+        assert!(names.contains(&"view_memory"), "{t:?}: {names:?}");
+        assert!(
+            !names.contains(&"hexdump"),
+            "{t:?}: disabled tool still listed"
+        );
+        assert!(
+            !names.contains(&"search_rop"),
+            "{t:?}: non-core tool listed"
+        );
+
+        // 2. Disk-backed append-only `.rz` journal persists & replays across sessions.
+        let opened = core
+            .ok(
+                "open_file",
+                json!({
+                    "path": target(),
+                    "analysis": "basic",
+                    "journal_path": journal.to_string_lossy()
+                }),
+            )
+            .await;
+        assert_eq!(
+            opened["journal_path"].as_str(),
+            Some(journal.to_string_lossy().as_ref()),
+            "{t:?}: {opened}"
+        );
+        core.ok(
+            "annotate_batch",
+            json!({
+                "comments": [{ "address": "entry0", "text": "journal_replay_marker" }],
+                "flags": [{ "address": "entry0", "name": "journal.flag", "size": 1 }]
+            }),
+        )
+        .await;
+        let on_disk = std::fs::read_to_string(&journal).expect("journal file written");
+        assert!(
+            on_disk.contains("CCu base64:") && on_disk.contains("f+ journal.flag"),
+            "{t:?}: journal contents: {on_disk}"
+        );
+
+        // 3. Per-call max_output_bytes truncates a single call without affecting the next.
+        let tiny = core
+            .call(
+                "disassemble_function",
+                json!({ "at": "entry0", "format": "text", "max_output_bytes": 256 }),
+            )
+            .await
+            .expect("tiny disasm");
+        let tiny_txt = tiny.content[0].as_text().unwrap().text.clone();
+        assert!(
+            tiny_txt.len() <= 400,
+            "{t:?}: expected per-call truncation, got {} bytes",
+            tiny_txt.len()
+        );
+
+        // 4. execute_python rz.decompile_batch & rz.view_memory parity + per-call timeout_secs.
+        if has_python {
+            let py = core
+                .ok(
+                    "execute_python",
+                    json!({
+                        "code": "vm = rz.view_memory('entry0', 16, mode='code')\ndb = rz.decompile_batch(['entry0'], max_lines_per_func=15)\n(vm.get('mode') == 'code', len(db.get('results', [])) == 1)"
+                    }),
+                )
+                .await;
+            assert_eq!(py["ok"], true, "{t:?}: {py}");
+            assert_eq!(py["result"], "(True, True)", "{t:?}: {py}");
+
+            let timed = core
+                .call(
+                    "execute_python",
+                    json!({
+                        "timeout_secs": 1,
+                        "code": "import time; time.sleep(5)"
+                    }),
+                )
+                .await;
+            assert!(
+                timed.is_err(),
+                "{t:?}: expected per-call timeout_secs error"
+            );
+        }
+
+        core.ok("close_file", json!({ "force": true })).await;
+        drop(core);
+
+        // Reopen fresh session with the same journal_path -> annotations replayed automatically.
+        let reopened = Session::start(t, |c| {
+            c.allow_write = true;
+        })
+        .await;
+        reopened
+            .ok(
+                "open_file",
+                json!({
+                    "path": target(),
+                    "analysis": "basic",
+                    "journal_path": journal.to_string_lossy()
+                }),
+            )
+            .await;
+        let cmt = reopened
+            .call("command", json!({ "command": "CC. @ entry0" }))
+            .await
+            .expect("CC.");
+        let cmt_txt = cmt.content[0].as_text().unwrap().text.clone();
+        assert!(
+            cmt_txt.contains("journal_replay_marker"),
+            "{t:?}: expected replayed comment, got {cmt_txt:?}"
+        );
+        let flag_addr = reopened
+            .call("command", json!({ "command": "s journal.flag; s" }))
+            .await
+            .expect("flag seek");
+        assert!(
+            flag_addr.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .trim()
+                .starts_with("0x"),
+            "{t:?}: expected replayed flag"
+        );
+        let _ = std::fs::remove_file(&journal);
+    }
+}

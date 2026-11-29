@@ -6,12 +6,14 @@
 pub const WORKFLOW_DOC: &str = r#"# Rizin MCP Workflow Guide
 
 ## 1. Multi-Session Lifecycle & Leases
-- `open_file(path, project?, arch?, bits?, base_addr?, include_summary?, new_session?, reuse?, client_id?)`:
+- `open_file(path, project?, journal_path?, arch?, bits?, base_addr?, include_summary?, new_session?, reuse?, client_id?)`:
   Opens a binary, Rizin URI, or raw shellcode blob (`arch="x86"`, `bits=32|64`, `base_addr="0x10000000"`).
+  Pass `journal_path` (`.rz`, requires `--allow-write`) to auto-append mutations and replay them on reopen.
   Returns `session_id`, `lease_id`, binary `info`, and optional `summary` triage card.
-- `list_sessions()`: Lists all active sessions, bound `.rzdb` projects, and lease counts.
+- `list_sessions()`: Lists all active sessions, bound `.rzdb` projects, `.rz` journals, and lease counts.
 - `save_project(path?, session_id?)`: Persists annotations and analysis to a `.rzdb` project (`Ps`).
 - `close_file(session_id?, lease_id?, save?, force?)`: Releases one lease (keeping the session warm while other leases remain) or closes the session.
+- Optional per-call overrides accepted by any tool: `session_id`, `timeout_secs` (`1..=--command-timeout`), and `max_output_bytes` (`256..=--max-output-bytes`).
 
 ## 2. Recommended Analysis Flow
 1. **Triage**: Open with `include_summary=true` and query structure via `sql_query` (views: `v_function_hotspots`, `v_string_xrefs`, `v_import_xrefs`, `v_callgraph`).
