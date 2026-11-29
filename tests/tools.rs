@@ -6,7 +6,9 @@
 
 use rizin_mcp::RizinServer;
 use rizin_mcp::config::{ServerConfig, Transport};
-use rmcp::model::{CallToolRequestParams, CallToolResult, ReadResourceRequestParams};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, ReadResourceRequestParams, ResourceContents,
+};
 use rmcp::service::{RoleClient, RunningService, ServiceError};
 use rmcp::{ErrorData, ServiceExt};
 use serde_json::{Value, json};
@@ -2232,5 +2234,120 @@ async fn view_memory_and_search_memory_modes() {
             .await;
         assert_eq!(h_xor["hits"][0]["addr"], "0x100040", "{t:?}: {h_xor}");
         assert_eq!(h_xor["hits"][0]["xor_key"], "0x5a", "{t:?}: {h_xor}");
+    }
+}
+
+#[tokio::test]
+async fn sql_query_mirror_and_docs_resources() {
+    for t in transports() {
+        let s = Session::start(t, |c| {
+            c.allow_write = true;
+        })
+        .await;
+
+        // Static documentation resources are readable before any file is opened.
+        let wf = s
+            .client
+            .read_resource(ReadResourceRequestParams::new("rizin://docs/workflow"))
+            .await
+            .expect("workflow doc");
+        let wf_text = match &wf.contents[0] {
+            ResourceContents::TextResourceContents { text, .. } => text.as_str(),
+            _ => panic!("expected text resource"),
+        };
+        assert!(wf_text.contains("Rizin MCP Workflow Guide"), "{t:?}");
+
+        let schema = s
+            .client
+            .read_resource(ReadResourceRequestParams::new("rizin://docs/sql-schema"))
+            .await
+            .expect("sql-schema doc");
+        let schema_text = match &schema.contents[0] {
+            ResourceContents::TextResourceContents { text, .. } => text.as_str(),
+            _ => panic!("expected text resource"),
+        };
+        assert!(schema_text.contains("v_function_hotspots"), "{t:?}");
+
+        s.ok(
+            "open_file",
+            json!({ "path": target(), "analysis": "basic" }),
+        )
+        .await;
+
+        // `reference` surfaces radare2-to-Rizin trap hints alongside live ?+j matches.
+        if let Ok(r) = s.call("reference", json!({ "query": "afvn" })).await
+            && r.is_error != Some(true)
+        {
+            let sc = r.structured_content.unwrap_or(Value::Null);
+            assert!(
+                sc.get("hints")
+                    .and_then(Value::as_array)
+                    .is_some_and(|h| !h.is_empty()),
+                "{t:?}: expected afvn trap hint: {sc}"
+            );
+        }
+
+        #[cfg(feature = "sqlite")]
+        {
+            // Query pre-built view + sections + hex literal comparison.
+            let hot = s
+                .ok(
+                    "sql_query",
+                    json!({
+                        "query": "SELECT addr, name, size, xrefs_in FROM v_function_hotspots WHERE size > 0 ORDER BY size DESC LIMIT 5"
+                    }),
+                )
+                .await;
+            assert!(hot["row_count"].as_u64().unwrap_or(0) >= 1, "{t:?}: {hot}");
+            assert!(
+                hot["rows"][0][0]
+                    .as_str()
+                    .is_some_and(|a| a.starts_with("0x")),
+                "{t:?}: expected auto-hex addr: {hot}"
+            );
+
+            // Batched semicolon query + PRAGMA table_info + compact text format.
+            let batch = s
+                .ok(
+                    "sql_query",
+                    json!({
+                        "query": "SELECT name, perm FROM sections LIMIT 3; PRAGMA table_info(functions)",
+                        "format": "text"
+                    }),
+                )
+                .await;
+            assert_eq!(batch["batch"], true, "{t:?}: {batch}");
+            assert_eq!(batch["count"], 2, "{t:?}: {batch}");
+            assert!(
+                batch["results"][0]["row_count"].as_u64().unwrap_or(0) >= 1,
+                "{t:?}: {batch}"
+            );
+
+            // Write/DDL queries are rejected by the read-only authorizer/validator.
+            let err = s
+                .call("sql_query", json!({ "query": "DELETE FROM functions" }))
+                .await;
+            assert!(err.is_err(), "{t:?}: DELETE must be rejected");
+
+            // Automatic mirror invalidation after an annotation mutation.
+            let first_addr = hot["rows"][0][0].as_str().unwrap().to_string();
+            s.ok(
+                "set_comment",
+                json!({ "address": first_addr, "text": "sql_invalidation_marker" }),
+            )
+            .await;
+            let comments = s
+                .ok(
+                    "sql_query",
+                    json!({
+                        "query": format!("SELECT addr, text FROM comments WHERE addr = {first_addr}")
+                    }),
+                )
+                .await;
+            assert_eq!(
+                comments["rows"][0][1], "sql_invalidation_marker",
+                "{t:?}: expected fresh comment after mutation: {comments}"
+            );
+        }
     }
 }

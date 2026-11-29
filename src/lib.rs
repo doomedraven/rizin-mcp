@@ -40,6 +40,7 @@
 
 pub mod backend;
 pub mod config;
+pub mod docs;
 pub mod error;
 #[cfg(feature = "api")]
 pub mod ffi;
@@ -52,6 +53,8 @@ pub mod pipe;
 pub mod rzcore;
 pub mod server;
 pub mod session;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 pub mod status;
 pub mod util;
 

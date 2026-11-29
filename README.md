@@ -92,7 +92,13 @@ produces the full listing, which the server then slices.
   with `save: true` to persist its bound `.rzdb` project, or `force: true`)
 - `session_info`, `analyze` (none/basic/full/experimental), `seek`
 - `reference` — search Rizin's live command reference tree (`?+j`, Rizin 0.10+,
-  cached per session)
+  cached per session) with radare2-to-Rizin syntax trap hints
+- `sql_query` — read-only SQL (`SELECT`, `WITH ...`, schema `PRAGMA`) against a
+  per-session SQLite WAL mirror (`functions`, `strings`, `imports`, `exports`,
+  `sections`, `flags`, `xrefs`, `comments`, `entries`, `local_types` + views
+  `v_function_hotspots`, `v_string_xrefs`, `v_import_xrefs`, `v_callgraph`);
+  supports `0x...` hex literals, unsigned 64-bit comparisons, batched queries,
+  and auto-hex formatting (enabled via the default `sqlite` Cargo feature)
 - Every session-scoped tool accepts an optional `session_id` parameter (and
   resource URIs accept `?session_id=<id>`); omitting it targets the active
   session. On the `pipe` backend, MCP request cancellation sends `SIGINT` first
@@ -178,8 +184,8 @@ produces the full listing, which the server then slices.
 
 **Resources:** `rizin://info`, `rizin://functions`, `rizin://strings`,
 `rizin://sections`, `rizin://imports`, `rizin://exports`, `rizin://symbols`,
-`rizin://entrypoints`, `rizin://headers`, plus the template
-`rizin://disasm/{address}`.
+`rizin://entrypoints`, `rizin://headers`, `rizin://docs/workflow`,
+`rizin://docs/sql-schema`, plus the template `rizin://disasm/{address}`.
 
 **Prompts:** `triage_binary`, `analyze_function`, `find_vulnerabilities`.
 

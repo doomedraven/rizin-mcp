@@ -48,6 +48,21 @@ const RESOURCES: &[(&str, &str, &str)] = &[
     ("rizin://headers", "structured header fields (iHj)", "iHj"),
 ];
 
+/// Static documentation resources readable without an open session:
+/// `(uri, display name, markdown body)`.
+const DOCS_RESOURCES: &[(&str, &str, &str)] = &[
+    (
+        "rizin://docs/workflow",
+        "Rizin MCP workflow guide and Rizin 0.10 syntax rules",
+        crate::docs::WORKFLOW_DOC,
+    ),
+    (
+        "rizin://docs/sql-schema",
+        "Read-only SQLite WAL mirror DDL and example queries",
+        crate::docs::SQL_SCHEMA_DOC,
+    ),
+];
+
 /// Why the sigdb may be empty, and how to fill it.
 const SIGDB_HINT: &str = "The sigdb is empty: Rizin installs it only when built with \
     `meson -Dinstall_sigdb=true`. Alternatively clone https://github.com/rizinorg/sigdb and \
@@ -181,6 +196,8 @@ impl RizinServer {
                 }
             }
         }
+        #[cfg(not(feature = "sqlite"))]
+        router.remove_route("sql_query");
         let listed_tools: Vec<Tool> = router
             .list_all()
             .into_iter()
@@ -893,7 +910,8 @@ impl RizinServer {
     /// Search Rizin's live command reference (`?+j`).
     #[tool(
         description = "Search Rizin's live command reference tree (`?+j`, Rizin 0.10+) by \
-        command prefix or keyword (e.g. `pdf`, `flirt`, `xref`). Cached per session.",
+        command prefix or keyword (e.g. `pdf`, `flirt`, `xref`), plus radare2-to-Rizin \
+        syntax trap hints. Cached per session.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn reference(
@@ -902,7 +920,93 @@ impl RizinServer {
     ) -> Result<CallToolResult, ErrorData> {
         let tree = self.manager.command_tree_in(None).await.mcp()?;
         let hits = search_command_tree(&tree, &p.query).mcp()?;
-        Ok(self.listing(Value::Array(hits), &p.page))
+        let hints = crate::docs::lookup_trap_hints(&p.query);
+        let mut res = self.listing(Value::Array(hits), &p.page);
+        if !hints.is_empty()
+            && let Some(sc) = res.structured_content.as_mut()
+            && let Some(obj) = sc.as_object_mut()
+        {
+            obj.insert("hints".into(), json!(hints));
+            if let Ok(text) = serde_json::to_string(sc) {
+                res.content = vec![ContentBlock::text(text)];
+            }
+        }
+        Ok(res)
+    }
+
+    /// Run read-only SQL queries against the session's lazily populated SQLite
+    /// WAL mirror (`functions`, `strings`, `imports`, `exports`, `sections`,
+    /// `flags`, `xrefs`, `comments`, `entries`, `local_types` + pre-built views).
+    #[tool(
+        description = "Run read-only SQL (`SELECT`, `WITH ...`, or schema `PRAGMA \
+        table_info`/`table_list`) against a per-session SQLite WAL mirror of Rizin \
+        tables (`functions`, `strings`, `imports`, `exports`, `sections`, `flags`, \
+        `xrefs`, `comments`, `entries`, `local_types`) and views (`v_function_hotspots`, \
+        `v_string_xrefs`, `v_import_xrefs`, `v_callgraph`). Supports `0x...` hex \
+        literals, unsigned 64-bit comparisons, batched queries, and auto-hex address \
+        formatting. See resource `rizin://docs/sql-schema` for full DDL.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn sql_query(
+        &self,
+        Parameters(p): Parameters<SqlQueryParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        #[cfg(not(feature = "sqlite"))]
+        {
+            let _ = p;
+            return Err(RizinError::NotPermitted(
+                "sql_query is unavailable (compiled without the `sqlite` feature)".into(),
+            )
+            .to_error_data());
+        }
+        #[cfg(feature = "sqlite")]
+        {
+            let mut statements: Vec<String> = Vec::new();
+            if let Some(q) = p.query.as_deref() {
+                statements.extend(crate::sqlite::split_sql_statements(q));
+            }
+            if let Some(qs) = p.queries.as_ref() {
+                for q in qs {
+                    statements.extend(crate::sqlite::split_sql_statements(q));
+                }
+            }
+            if statements.is_empty() {
+                return Err(RizinError::InvalidArgument {
+                    arg: "query".into(),
+                    reason: "provide a SQL statement in `query` or `queries`".into(),
+                }
+                .to_error_data());
+            }
+            if statements.len() > crate::sqlite::MAX_BATCH_QUERIES {
+                return Err(RizinError::InvalidArgument {
+                    arg: format!("{} statements", statements.len()),
+                    reason: format!(
+                        "at most {} SQL statements may be batched per call",
+                        crate::sqlite::MAX_BATCH_QUERIES
+                    ),
+                }
+                .to_error_data());
+            }
+            let max_rows = usize::try_from(
+                p.max_rows
+                    .unwrap_or(crate::sqlite::DEFAULT_MAX_ROWS as u64)
+                    .clamp(1, crate::sqlite::HARD_MAX_ROWS as u64),
+            )
+            .unwrap_or(crate::sqlite::DEFAULT_MAX_ROWS);
+            let refresh = p.refresh.unwrap_or(false);
+            let format_hex = p.format_hex.unwrap_or(true);
+            let value = self
+                .manager
+                .sql_query(&statements, max_rows, refresh, format_hex)
+                .await
+                .mcp()?;
+            let fmt = p.format.unwrap_or(self.manager.config().default_format);
+            if fmt == OutputFormat::Text {
+                let text = crate::sqlite::format_sql_text(&value);
+                return Ok(self.text_result_meta(text, value));
+            }
+            Ok(self.json_result(value))
+        }
     }
 
     /// Run analysis at a chosen depth.
@@ -923,6 +1027,7 @@ impl RizinServer {
         let level = p.level.unwrap_or(AnalysisLevel::Full);
         if let Some(cmd) = level.command() {
             self.manager.cmd(cmd).await.mcp()?;
+            self.manager.bump_mutation_rev().await;
         }
         let functions = self
             .manager
@@ -975,6 +1080,7 @@ impl RizinServer {
     ) -> Result<CallToolResult, ErrorData> {
         self.ensure_raw()?;
         let out = self.manager.exec(&p.command).await.mcp()?;
+        self.manager.bump_mutation_rev().await;
         // A pipe to Rizin before 0.10 reports no status, so a command that
         // printed nothing but an error is taken as failed.
         let legacy_failure = out.status == CmdStatus::Unknown
@@ -1043,6 +1149,7 @@ impl RizinServer {
     ) -> Result<CallToolResult, ErrorData> {
         self.ensure_raw()?;
         let value = self.manager.cmdj(&p.command).await.mcp()?;
+        self.manager.bump_mutation_rev().await;
         Ok(self.json_result(value))
     }
 
@@ -1142,6 +1249,9 @@ impl RizinServer {
             "failed": fail_count,
             "results": results,
         });
+        if ok_count > 0 {
+            self.manager.bump_mutation_rev().await;
+        }
         if fmt == OutputFormat::Text {
             return Ok(self.text_result_meta(text_sections.join("\n"), summary));
         }
@@ -1508,6 +1618,7 @@ impl RizinServer {
     ) -> Result<CallToolResult, ErrorData> {
         let suffix = at_suffix(&p.at).mcp()?;
         self.manager.cmd(&format!("af{suffix}")).await.mcp()?;
+        self.manager.bump_mutation_rev().await;
         Ok(self.json_result(self.manager.cmdj(&format!("afij{suffix}")).await.mcp()?))
     }
 
@@ -3847,6 +3958,7 @@ impl RizinServer {
         };
         let before = self.flirt_flag_count().await?;
         let out = self.manager.cmd(&cmd).await.mcp()?;
+        self.manager.bump_mutation_rev().await;
         let applied = self.flirt_flag_count().await?.saturating_sub(before);
         let files: Vec<&str> = out
             .lines()
@@ -3903,6 +4015,7 @@ impl RizinServer {
             }
             .to_error_data());
         }
+        self.manager.bump_mutation_rev().await;
         let matched = out
             .output
             .split_whitespace()
@@ -3996,6 +4109,7 @@ impl RizinServer {
         if out.trim().is_empty() {
             return Err(RizinError::NotPermitted(HINT.into()).to_error_data());
         }
+        self.manager.bump_mutation_rev().await;
         Ok(self.text_result(out))
     }
 
@@ -4600,10 +4714,13 @@ impl ServerHandler for RizinServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        let resources = RESOURCES
+        let mut resources: Vec<Resource> = RESOURCES
             .iter()
             .map(|(uri, name, _)| Resource::new(*uri, *name))
             .collect();
+        for (uri, name, _) in DOCS_RESOURCES {
+            resources.push(Resource::new(*uri, *name));
+        }
         Ok(ListResourcesResult::with_all_items(resources))
     }
 
@@ -4626,6 +4743,11 @@ impl ServerHandler for RizinServer {
     ) -> Result<ReadResourceResponse, ErrorData> {
         let uri = request.uri.as_str();
         let (base_uri, session_id) = split_resource_uri(uri);
+        if let Some((_, _, doc)) = DOCS_RESOURCES.iter().find(|(u, _, _)| *u == base_uri) {
+            let (body, _) =
+                truncate_text((*doc).to_string(), self.manager.config().max_output_bytes);
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(body, uri)]).into());
+        }
         let cancel = Some(context.ct.clone());
         let value = self
             .manager
