@@ -20,11 +20,11 @@ const COMMANDS: &[&str] = &[
     "ij", "iej", "iSj", "iSSj", "irj", "iij", "iEj", "isj", "ilj", "icj", "izj", "izzj", "iHj",
     "ihj", "iCj", "iVj", "iRj", // flags
     "flj", "fslj", "fss+", "fss-", "f+", "f-", "fd", // functions and references
-    "aflj", "afij", "afvlj", "af", "afn", "afvn", "afs", "afsj", "afsbj", "axtj", "axfj", "agf",
-    // printing
+    "aflj", "afij", "afvlj", "af", "afn", "afvn", "afs", "afsj", "afsbj", "axtj", "axfj", "afxj",
+    "agf", // printing
     "pdj", "pdfj", "pdr", "pxj", "p8", "pa", "aoj", "ph", "phlj", "plf", "Lcj", "aij", "omlj",
     // comments, projects, writing
-    "CC", "CC-", "CC.", "Po", "Ps", "wx", // searching and diffing
+    "CC", "CCu", "CC-", "CC.", "Po", "Ps", "wx", // searching and diffing
     "/xj", "/v1j", "/v2j", "/v4j", "/v8j", "/Rj", "/mj", "/cmj", "cxj", "cfj",
     // FLIRT and RzIL
     "Fl", "Fa", "Fs", "Fd", "Fc", "aezi", "aezsej", // debugger

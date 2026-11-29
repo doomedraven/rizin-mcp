@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use serde_json::Value;
 
 use crate::error::RizinError;
 
@@ -274,6 +275,224 @@ pub fn validate_project_extension(path: &str) -> Result<(), RizinError> {
         });
     }
     Ok(())
+}
+
+/// Require a Rizin script path to end with the `.rz` extension.
+///
+/// # Errors
+/// Returns [`RizinError::InvalidArgument`] if `path` ends with a directory
+/// separator or does not have a `.rz` filename extension.
+pub fn validate_script_extension(path: &str) -> Result<(), RizinError> {
+    let valid = !path.ends_with('/')
+        && !path.ends_with('\\')
+        && Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("rz"));
+    if !valid {
+        return Err(RizinError::InvalidArgument {
+            arg: path.to_string(),
+            reason: "Rizin script path must end with '.rz'".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Validate a Rizin architecture name (e.g. `x86`, `arm`, `mips`, `riscv`).
+///
+/// # Errors
+/// Returns [`RizinError::InvalidArgument`] for empty, overly long, or invalid
+/// architecture names.
+pub fn validate_arch(arch: &str) -> Result<String, RizinError> {
+    let trimmed = arch.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return Err(RizinError::InvalidArgument {
+            arg: arch.to_string(),
+            reason: "arch must contain 1..=32 ASCII alphanumeric, '_', '.', or '-' characters"
+                .into(),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate a Rizin bitness (`8`, `16`, `32`, or `64`).
+///
+/// # Errors
+/// Returns [`RizinError::InvalidArgument`] for unsupported bit widths.
+pub fn validate_bits(bits: u32) -> Result<u32, RizinError> {
+    if matches!(bits, 8 | 16 | 32 | 64) {
+        Ok(bits)
+    } else {
+        Err(RizinError::InvalidArgument {
+            arg: bits.to_string(),
+            reason: "bits must be one of 8, 16, 32, or 64".into(),
+        })
+    }
+}
+
+/// Strip repetitive `// WARNING: [rz-ghidra]` header lines from decompiled code,
+/// returning `(cleaned_code, deduplicated_warnings)`.
+pub fn strip_rz_ghidra_warnings(code: &str) -> (String, Vec<String>) {
+    let mut clean = Vec::new();
+    let mut warnings = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for line in code.lines() {
+        let trimmed = line.trim_start();
+        if let Some(after_slashes) = trimmed.strip_prefix("//") {
+            let body = after_slashes.trim_start();
+            if let Some(after_warn) = body.strip_prefix("WARNING:") {
+                let after_warn = after_warn.trim_start();
+                if let Some(msg) = after_warn.strip_prefix("[rz-ghidra]") {
+                    let msg = msg.trim();
+                    let entry = if msg.is_empty() {
+                        trimmed.to_string()
+                    } else {
+                        msg.to_string()
+                    };
+                    if seen.insert(entry.clone()) {
+                        warnings.push(entry);
+                    }
+                    continue;
+                }
+            }
+        }
+        clean.push(line);
+    }
+    (clean.join("\n"), warnings)
+}
+
+/// Import-name substrings highlighted in compact triage summaries.
+const SUSPICIOUS_IMPORT_TOKENS: &[&str] = &[
+    "virtualalloc",
+    "virtualprotect",
+    "writeprocessmemory",
+    "createremotethread",
+    "loadlibrary",
+    "getprocaddress",
+    "ntunmapviewofsection",
+    "setthreadcontext",
+    "resumethread",
+    "winexec",
+    "shellexecute",
+    "createprocess",
+    "urldownload",
+    "internetopen",
+    "internetconnect",
+    "httpsendrequest",
+    "wsasocket",
+    "connect",
+    "crypt",
+    "bcrypt",
+    "regsetvalue",
+    "regcreatekey",
+    "createservice",
+    "isdebuggerpresent",
+    "checkremotedebuggerpresent",
+    "ptrace",
+    "mprotect",
+    "dlopen",
+    "dlsym",
+    "execve",
+    "fork",
+    "socket",
+];
+
+/// Build a compact binary triage card (`counts`, `sections`, `suspicious_imports`,
+/// `top_functions`) from raw Rizin JSON listings.
+pub fn build_triage_summary_from_json(
+    funcs: &[Value],
+    strings: &[Value],
+    imports: &[Value],
+    exports: &[Value],
+    sections: &[Value],
+) -> Value {
+    let sec_cards: Vec<Value> = sections
+        .iter()
+        .take(16)
+        .map(|s| {
+            let vaddr = s
+                .get("vaddr")
+                .and_then(Value::as_u64)
+                .map(|a| format!("0x{a:x}"))
+                .unwrap_or_else(|| "0x0".into());
+            serde_json::json!({
+                "name": s.get("name").and_then(Value::as_str).unwrap_or(""),
+                "vaddr": vaddr,
+                "size": s.get("size").and_then(Value::as_u64).unwrap_or(0),
+                "vsize": s.get("vsize").and_then(Value::as_u64).unwrap_or(0),
+                "perm": s.get("perm").and_then(Value::as_str).unwrap_or(""),
+                "entropy": s.get("entropy").and_then(Value::as_f64).unwrap_or(0.0),
+            })
+        })
+        .collect();
+
+    let mut suspicious_imports = Vec::new();
+    let mut seen_imps = std::collections::BTreeSet::new();
+    for imp in imports.iter().take(1000) {
+        let name = imp.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if SUSPICIOUS_IMPORT_TOKENS
+            .iter()
+            .any(|tok| lower.contains(tok))
+        {
+            let lib = imp.get("libname").and_then(Value::as_str).unwrap_or("");
+            let label = if lib.is_empty() {
+                name.to_string()
+            } else {
+                format!("{lib}!{name}")
+            };
+            if seen_imps.insert(label.clone()) {
+                suspicious_imports.push(Value::String(label));
+                if suspicious_imports.len() >= 30 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut ranked: Vec<(u64, &Value)> = funcs
+        .iter()
+        .map(|f| (f.get("size").and_then(Value::as_u64).unwrap_or(0), f))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    let top_functions: Vec<Value> = ranked
+        .into_iter()
+        .take(15)
+        .map(|(size, f)| {
+            let addr = f
+                .get("offset")
+                .and_then(Value::as_u64)
+                .map(|a| format!("0x{a:x}"))
+                .unwrap_or_else(|| "0x0".into());
+            serde_json::json!({
+                "addr": addr,
+                "name": f.get("name").and_then(Value::as_str).unwrap_or(""),
+                "size": size,
+                "nbbs": f.get("nbbs").and_then(Value::as_u64).unwrap_or(0),
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "counts": {
+            "functions": funcs.len(),
+            "strings": strings.len(),
+            "imports": imports.len(),
+            "exports": exports.len(),
+            "sections": sections.len(),
+        },
+        "sections": sec_cards,
+        "suspicious_imports": suspicious_imports,
+        "top_functions": top_functions,
+    })
 }
 
 /// Collapse runs of whitespace into single spaces and trim.
@@ -1266,5 +1485,55 @@ mod tests {
         assert_eq!(flirt[0]["cmd"], "Fs");
 
         assert!(search_command_tree(&flat, "   ").is_err());
+    }
+
+    #[test]
+    fn validate_arch_bits_script_and_ghidra_warning_stripper() {
+        assert_eq!(validate_arch("x86").unwrap(), "x86");
+        assert_eq!(validate_arch("arm.v8").unwrap(), "arm.v8");
+        assert!(validate_arch("").is_err());
+        assert!(validate_arch("x86;id").is_err());
+
+        for b in [8, 16, 32, 64] {
+            assert_eq!(validate_bits(b).unwrap(), b);
+        }
+        assert!(validate_bits(12).is_err());
+        assert!(validate_bits(0).is_err());
+
+        assert!(validate_script_extension("/tmp/notes.rz").is_ok());
+        assert!(validate_script_extension("/tmp/notes.RZ").is_ok());
+        assert!(validate_script_extension("/tmp/.rz").is_err());
+        assert!(validate_script_extension("/tmp/notes.sh").is_err());
+        assert!(validate_script_extension("/tmp/dir.rz/").is_err());
+
+        let raw = "// WARNING: [rz-ghidra] Could not recover jumptable\n// WARNING: [rz-ghidra] Could not recover jumptable\nint main(void) {\n    return 0;\n}";
+        let (clean, warns) = strip_rz_ghidra_warnings(raw);
+        assert_eq!(clean, "int main(void) {\n    return 0;\n}");
+        assert_eq!(warns, vec!["Could not recover jumptable".to_string()]);
+    }
+
+    #[test]
+    fn triage_summary_ranks_functions_and_highlights_imports() {
+        let funcs = vec![
+            serde_json::json!({"offset": 0x1000u64, "name": "small", "size": 16, "nbbs": 1}),
+            serde_json::json!({"offset": 0x2000u64, "name": "big", "size": 512, "nbbs": 12}),
+        ];
+        let strings = vec![serde_json::json!({"string": "hello"})];
+        let imports = vec![
+            serde_json::json!({"libname": "kernel32.dll", "name": "VirtualAlloc"}),
+            serde_json::json!({"libname": "libc", "name": "printf"}),
+        ];
+        let exports = vec![];
+        let sections = vec![
+            serde_json::json!({"name": ".text", "vaddr": 0x1000u64, "size": 4096, "vsize": 4096, "perm": "r-x", "entropy": 6.1}),
+        ];
+        let card = build_triage_summary_from_json(&funcs, &strings, &imports, &exports, &sections);
+        assert_eq!(card["counts"]["functions"], 2);
+        assert_eq!(card["top_functions"][0]["name"], "big");
+        assert_eq!(card["top_functions"][0]["addr"], "0x2000");
+        assert_eq!(
+            card["suspicious_imports"],
+            serde_json::json!(["kernel32.dll!VirtualAlloc"])
+        );
     }
 }
