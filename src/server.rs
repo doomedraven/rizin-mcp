@@ -26,13 +26,14 @@ use crate::session::{AnalysisLevel, OpenOptions, SessionManager};
 use crate::status::CmdStatus;
 use crate::util::{
     CRYPTO_CONSTANT_PATTERNS, at_suffix, check_decompile_cfg_guard, clamp_count,
-    contains_project_load, extract_io_map_ranges, filter_script_line, format_decompile_annotated,
-    format_decompile_lines, format_disasm_ops_text, format_hexdump_text, format_search_memory_text,
-    gadget_matches_exactly, lookup_containing_function, parse_address_u64, parse_hex_bytes,
+    contains_project_load, extract_io_map_ranges, extract_single_pdg_target, filter_script_line,
+    format_decompile_annotated, format_decompile_lines, format_disasm_ops_text,
+    format_hexdump_text, format_search_memory_text, gadget_matches_exactly,
+    is_mutating_raw_command, lookup_containing_function, parse_address_u64, parse_hex_bytes,
     parse_instructions, parse_rop_query, quote_arg, scan_xor_single_byte, search_command_tree,
     strip_rz_ghidra_warnings, to_hex, validate_algo, validate_contained_path, validate_flag_name,
-    validate_location, validate_number, validate_project_extension, validate_script_extension,
-    validate_type_name,
+    validate_location, validate_number, validate_project_extension, validate_raw_command_guard,
+    validate_script_extension, validate_type_name,
 };
 
 /// Resources exposed by the server: `(uri, display name, rizin JSON command)`.
@@ -1442,6 +1443,25 @@ impl RizinServer {
         Ok(self.json_result(json!({ "offset": offset.trim() })))
     }
 
+    async fn enforce_raw_command_guard(&self, cmd: &str) -> Result<(), ErrorData> {
+        if !self.manager.config().guard_raw {
+            return Ok(());
+        }
+        if let Some(reason) = validate_raw_command_guard(cmd) {
+            return Err(RizinError::NotPermitted(reason).to_error_data());
+        }
+        if let Some(target) = extract_single_pdg_target(cmd) {
+            let suffix = if target.is_empty() {
+                String::new()
+            } else {
+                format!(" @ {target}")
+            };
+            self.enforce_decompile_guard(&suffix, "ghidra", false)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Run a raw Rizin command and return its text output.
     #[tool(
         description = "Run a raw Rizin command line and return its text output. Chain \
@@ -1462,14 +1482,19 @@ impl RizinServer {
         Parameters(p): Parameters<CommandParams>,
     ) -> Result<CallToolResult, ErrorData> {
         self.ensure_raw()?;
+        self.enforce_raw_command_guard(&p.command).await?;
         let out = self.manager.exec(&p.command).await.mcp()?;
-        self.manager.bump_mutation_rev().await;
         // A pipe to Rizin before 0.10 reports no status, so a command that
         // printed nothing but an error is taken as failed.
         let legacy_failure = out.status == CmdStatus::Unknown
             && out.output.trim().is_empty()
             && out.messages.iter().any(|m| m.starts_with("ERROR"));
         if !out.status.is_failure() && !legacy_failure {
+            if is_mutating_raw_command(&p.command) {
+                self.manager.record(p.command.trim().to_string()).await;
+            } else {
+                self.manager.bump_mutation_rev().await;
+            }
             if contains_project_load(&p.command) {
                 let _ = self.manager.reapply_agent_config().await;
             }
@@ -1493,6 +1518,7 @@ impl RizinServer {
             )));
             return Ok(CallToolResult::success(content));
         }
+        self.manager.bump_mutation_rev().await;
         // A chained line may have printed useful output before failing.
         let mut content = Vec::new();
         if !out.output.is_empty() {
@@ -1508,12 +1534,21 @@ impl RizinServer {
             summary.push('\n');
             summary.push_str(&out.detail());
         }
+        let trap_hint = crate::docs::lookup_trap_hint_for_command(&p.command);
+        if let Some(hint) = trap_hint {
+            summary.push_str("\nhint: ");
+            summary.push_str(hint);
+        }
         content.push(ContentBlock::text(summary));
         let mut result = CallToolResult::error(content);
-        result.structured_content = Some(json!({
+        let mut sc = json!({
             "status": out.status,
             "messages": out.messages,
-        }));
+        });
+        if let Some(hint) = trap_hint {
+            sc["hint"] = json!(hint);
+        }
+        result.structured_content = Some(sc);
         Ok(result)
     }
 
@@ -1533,8 +1568,22 @@ impl RizinServer {
         Parameters(p): Parameters<CommandParams>,
     ) -> Result<CallToolResult, ErrorData> {
         self.ensure_raw()?;
-        let value = self.manager.cmdj(&p.command).await.mcp()?;
-        self.manager.bump_mutation_rev().await;
+        self.enforce_raw_command_guard(&p.command).await?;
+        let value = match self.manager.cmdj(&p.command).await {
+            Ok(v) => v,
+            Err(e) => {
+                let mut err = e.to_error_data();
+                if let Some(hint) = crate::docs::lookup_trap_hint_for_command(&p.command) {
+                    err.message = format!("{}\nhint: {hint}", err.message).into();
+                }
+                return Err(err);
+            }
+        };
+        if is_mutating_raw_command(&p.command) {
+            self.manager.record(p.command.trim().to_string()).await;
+        } else {
+            self.manager.bump_mutation_rev().await;
+        }
         Ok(self.json_result(value))
     }
 
@@ -1570,14 +1619,42 @@ impl RizinServer {
         let total = p.commands.len();
 
         for (idx, cmd) in p.commands.iter().enumerate() {
+            if let Err(err) = self.enforce_raw_command_guard(cmd).await {
+                fail_count += 1;
+                let msg = err.message.into_owned();
+                results.push(json!({
+                    "command": cmd,
+                    "ok": false,
+                    "error": msg,
+                }));
+                if fmt == OutputFormat::Text {
+                    text_sections.push(format!(
+                        "=== [{}/{}] {cmd} ===\n[ERROR] {msg}",
+                        idx + 1,
+                        total
+                    ));
+                }
+                if stop_on_error {
+                    break;
+                }
+                continue;
+            }
             match self.manager.exec(cmd).await {
                 Ok(out) => {
                     let legacy_fail = out.status == CmdStatus::Unknown
                         && out.output.trim().is_empty()
                         && out.messages.iter().any(|m| m.starts_with("ERROR"));
                     let ok = !out.status.is_failure() && !legacy_fail;
+                    let trap_hint = if ok {
+                        None
+                    } else {
+                        crate::docs::lookup_trap_hint_for_command(cmd)
+                    };
                     if ok {
                         ok_count += 1;
+                        if is_mutating_raw_command(cmd) {
+                            self.manager.record(cmd.trim().to_string()).await;
+                        }
                         if contains_project_load(cmd) {
                             let _ = self.manager.reapply_agent_config().await;
                         }
@@ -1593,6 +1670,9 @@ impl RizinServer {
                     if !out.messages.is_empty() {
                         entry["messages"] = json!(out.messages);
                     }
+                    if let Some(hint) = trap_hint {
+                        entry["hint"] = json!(hint);
+                    }
                     if fmt == OutputFormat::Text {
                         let mut block = format!("=== [{}/{}] {cmd} ===", idx + 1, total);
                         if !out.output.trim().is_empty() {
@@ -1601,6 +1681,9 @@ impl RizinServer {
                         }
                         if !ok {
                             block.push_str(&format!("\n[ERROR] {}", out.detail()));
+                            if let Some(hint) = trap_hint {
+                                block.push_str(&format!("\n[HINT] {hint}"));
+                            }
                         }
                         text_sections.push(block);
                     }
@@ -1612,17 +1695,23 @@ impl RizinServer {
                 Err(e) => {
                     fail_count += 1;
                     let msg = e.to_string();
-                    results.push(json!({
+                    let trap_hint = crate::docs::lookup_trap_hint_for_command(cmd);
+                    let mut entry = json!({
                         "command": cmd,
                         "ok": false,
                         "error": msg,
-                    }));
+                    });
+                    if let Some(hint) = trap_hint {
+                        entry["hint"] = json!(hint);
+                    }
+                    results.push(entry);
                     if fmt == OutputFormat::Text {
-                        text_sections.push(format!(
-                            "=== [{}/{}] {cmd} ===\n[ERROR] {msg}",
-                            idx + 1,
-                            total
-                        ));
+                        let mut block =
+                            format!("=== [{}/{}] {cmd} ===\n[ERROR] {msg}", idx + 1, total);
+                        if let Some(hint) = trap_hint {
+                            block.push_str(&format!("\n[HINT] {hint}"));
+                        }
+                        text_sections.push(block);
                     }
                     if stop_on_error {
                         break;
@@ -2453,6 +2542,30 @@ impl RizinServer {
         Ok(())
     }
 
+    /// Ensure a function is defined at `suffix` before decompilation; when
+    /// `afij{suffix}` returns empty, run `af{suffix}` once and bump the session
+    /// mutation revision so subsequent CFG checks and decompilers see it.
+    async fn ensure_function_defined(&self, suffix: &str) -> bool {
+        let has_func = matches!(
+            self.cmdj_optional(&format!("afij{suffix}"), json!([])).await,
+            Ok(Value::Array(ref arr)) if !arr.is_empty()
+        );
+        if has_func {
+            return false;
+        }
+        let af_cmd = format!("af{suffix}");
+        if let Ok(out) = self.manager.exec(&af_cmd).await
+            && !out.status.is_failure()
+        {
+            self.manager.bump_mutation_rev().await;
+            return matches!(
+                self.cmdj_optional(&format!("afij{suffix}"), json!([])).await,
+                Ok(Value::Array(ref arr)) if !arr.is_empty()
+            );
+        }
+        false
+    }
+
     async fn decompile_one(&self, req: DecompileRequest<'_>) -> Result<(String, Value), ErrorData> {
         let DecompileRequest {
             suffix,
@@ -2463,6 +2576,7 @@ impl RizinServer {
             include_callees,
             force_decompile,
         } = req;
+        let auto_analyzed = self.ensure_function_defined(suffix).await;
         self.enforce_decompile_guard(suffix, which, force_decompile)
             .await?;
         let want_slice = start_line.is_some() || end_line.is_some();
@@ -2494,6 +2608,9 @@ impl RizinServer {
                     "end_line": re,
                     "include_line_prefix": true,
                 });
+                if auto_analyzed {
+                    meta["auto_analyzed"] = json!(true);
+                }
                 if re < total {
                     meta["truncated"] = json!(true);
                 }
@@ -2524,6 +2641,9 @@ impl RizinServer {
                     "end_line": re,
                     "include_line_prefix": true,
                 });
+                if auto_analyzed {
+                    meta["auto_analyzed"] = json!(true);
+                }
                 if re < total {
                     meta["truncated"] = json!(true);
                 }
@@ -2553,6 +2673,9 @@ impl RizinServer {
                 "end_line": re,
                 "include_line_prefix": include_prefix,
             });
+            if auto_analyzed {
+                meta["auto_analyzed"] = json!(true);
+            }
             if re < total {
                 meta["truncated"] = json!(true);
             }
@@ -2568,6 +2691,9 @@ impl RizinServer {
             return Ok((rendered, meta));
         }
         let mut meta = json!({ "decompiler": engine, "skipped": skipped });
+        if auto_analyzed {
+            meta["auto_analyzed"] = json!(true);
+        }
         if !warnings.is_empty() {
             meta["warnings"] = json!(warnings);
         }

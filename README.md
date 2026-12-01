@@ -386,6 +386,8 @@ rizin-mcp [FILE] [OPTIONS]
   --python <PATH>             Python 3 executable for `execute_python` (default: python3)
   --rizin-skill <FILE>        Local path to Rizin's `skills/rizin-analysis/SKILL.md` for `rizin://docs/rizin-analysis`
   --no-raw                    Disable the raw `command` / `command_json` / `command_batch` tools
+  --guard-raw                 Guard raw commands against `aaa`/`aaaa`, `pdg`/`pdd` `@@`/`;` chains, `*j~` line-greps, and oversized-CFG `pdg`
+  --evict-lru                 Evict least-recently-used session when `--max-sessions` is full (`pipe` backend)
   --command-timeout <SECS>    Per-command timeout (default: 120)
   --startup-timeout <SECS>    Startup/analysis timeout (default: 60)
   --max-output-bytes <BYTES>  Maximum size of one tool result or resource (default: 131072)

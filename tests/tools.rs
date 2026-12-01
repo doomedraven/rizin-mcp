@@ -2753,3 +2753,194 @@ async fn rizinrc_resilience_raw_po_reapply_and_force_decompile() {
 
     let _ = std::fs::remove_file(&rc_path);
 }
+
+#[tokio::test]
+async fn decompile_auto_af_raw_guards_journaling_and_lru_eviction() {
+    for t in transports() {
+        let journal = std::env::temp_dir().join(format!(
+            "rizin-mcp-raw-journal-test-{}-{t:?}.rz",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&journal);
+
+        let s = Session::start(t, |c| {
+            c.allow_write = true;
+            c.guard_raw = true;
+        })
+        .await;
+
+        // 1. Open with analysis="none" so entry0 has no defined function yet,
+        // then call `decompile` — auto-`af` must define the function and succeed.
+        s.ok(
+            "open_file",
+            json!({
+                "path": target(),
+                "analysis": "none",
+                "journal_path": journal.to_string_lossy()
+            }),
+        )
+        .await;
+        let dec = s
+            .call(
+                "decompile",
+                json!({ "at": "entry0", "decompiler": "pseudo" }),
+            )
+            .await
+            .expect("decompile with auto-af");
+        assert!(dec.is_error != Some(true), "{t:?}: {dec:?}");
+        assert!(
+            !dec.content[0].as_text().unwrap().text.trim().is_empty(),
+            "{t:?}: expected non-empty decompile output after auto-af"
+        );
+        if let Some(sc) = dec.structured_content.as_ref() {
+            assert_eq!(sc["auto_analyzed"], true, "{t:?}: {sc}");
+        }
+
+        // 2. --guard-raw refuses hang-prone raw patterns across command,
+        // command_json, and command_batch.
+        for bad in [
+            "aaa",
+            "pdg @@ fcn.*",
+            "pdg @ entry0; pdg @ entry0",
+            "af @ entry0; pdg @ entry0",
+            "aflj~entry0",
+        ] {
+            let err = s.call("command", json!({ "command": bad })).await;
+            assert!(
+                err.is_err(),
+                "{t:?}: --guard-raw must reject raw command `{bad}`"
+            );
+        }
+        let err_json = s
+            .call("command_json", json!({ "command": "aflj~entry0" }))
+            .await;
+        assert!(err_json.is_err(), "{t:?}: --guard-raw must reject aflj~");
+
+        // 3. Raw failure attaches actionable Rizin 0.10 trap hint.
+        let bad_cmd = s
+            .call("command", json!({ "command": "agj @ entry0" }))
+            .await
+            .expect("command returns CallToolResult::error");
+        assert_eq!(bad_cmd.is_error, Some(true), "{t:?}: {bad_cmd:?}");
+        let err_text = bad_cmd
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            err_text.contains("agf j"),
+            "{t:?}: expected agf j trap hint in `{err_text}`"
+        );
+
+        // 4. Raw mutating commands (`command` + `command_batch`) append to
+        // journal_path while read-only queries (`afl`, `s`) do not.
+        let ok_raw = s
+            .call(
+                "command",
+                json!({ "command": "afn pr12_raw_entry @ entry0" }),
+            )
+            .await
+            .expect("raw afn");
+        assert!(ok_raw.is_error != Some(true), "{t:?}: {ok_raw:?}");
+        let batch = s
+            .ok(
+                "command_batch",
+                json!({
+                    "commands": [
+                        "s entry0",
+                        "CCu pr12_batch_note @ entry0",
+                        "aaa"
+                    ]
+                }),
+            )
+            .await;
+        assert_eq!(batch["succeeded"], 2, "{t:?}: {batch}");
+        assert_eq!(batch["failed"], 1, "{t:?}: {batch}");
+
+        let journal_txt = std::fs::read_to_string(&journal).expect("journal written");
+        assert!(
+            journal_txt.contains("afn pr12_raw_entry @ entry0"),
+            "{t:?}: {journal_txt}"
+        );
+        assert!(
+            journal_txt.contains("CCu pr12_batch_note @ entry0"),
+            "{t:?}: {journal_txt}"
+        );
+        assert!(
+            !journal_txt.contains("s entry0"),
+            "{t:?}: read-only seek must not be journaled: {journal_txt}"
+        );
+        assert!(
+            !journal_txt.contains("aaa"),
+            "{t:?}: rejected command must not be journaled: {journal_txt}"
+        );
+
+        // Reopen with the same journal_path — raw mutations replay cleanly.
+        s.ok(
+            "open_file",
+            json!({
+                "path": target(),
+                "analysis": "basic",
+                "journal_path": journal.to_string_lossy()
+            }),
+        )
+        .await;
+        let info = s.ok("function_info", json!({ "at": "entry0" })).await;
+        assert_eq!(
+            info["items"][0]["name"], "pr12_raw_entry",
+            "{t:?}: raw rename must replay from .rz journal: {info}"
+        );
+
+        let _ = std::fs::remove_file(&journal);
+    }
+
+    // 5. --evict-lru evicts the least-recently-used session on Pipe backend.
+    if transports().contains(&Transport::Pipe) {
+        let s = Session::start(Transport::Pipe, |c| {
+            c.max_sessions = 2;
+            c.evict_lru = true;
+        })
+        .await;
+
+        let s1 = s
+            .ok("open_file", json!({ "path": target(), "analysis": "none" }))
+            .await;
+        let id1 = s1["session_id"].as_str().unwrap().to_string();
+
+        let s2 = s
+            .ok(
+                "open_file",
+                json!({ "path": "-", "analysis": "none", "new_session": true }),
+            )
+            .await;
+        let id2 = s2["session_id"].as_str().unwrap().to_string();
+
+        // Touch s1 so s2 becomes the least-recently-used session.
+        s.ok("binary_info", json!({ "session_id": id1 })).await;
+
+        let s3 = s
+            .ok(
+                "open_file",
+                json!({ "path": "-", "analysis": "none", "new_session": true }),
+            )
+            .await;
+        let id3 = s3["session_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            s3["evicted_session_id"], id2,
+            "expected LRU session {id2} to be evicted: {s3}"
+        );
+
+        let listed = s.ok("list_sessions", json!({})).await;
+        let ids: Vec<&str> = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x["session_id"].as_str())
+            .collect();
+        assert_eq!(ids.len(), 2, "{listed}");
+        assert!(ids.contains(&id1.as_str()), "{listed}");
+        assert!(ids.contains(&id3.as_str()), "{listed}");
+        assert!(!ids.contains(&id2.as_str()), "{listed}");
+    }
+}

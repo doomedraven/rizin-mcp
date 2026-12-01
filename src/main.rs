@@ -46,6 +46,17 @@ struct Cli {
     #[arg(long)]
     no_raw: bool,
 
+    /// Guard raw `command`/`command_json`/`command_batch` against hang-prone
+    /// patterns (`aaa`/`aaaa`, `pdg`/`pdd` `@@` or `;` chains, `*j~` JSON
+    /// line-greps, and oversized-CFG `pdg` calls).
+    #[arg(long)]
+    guard_raw: bool,
+
+    /// Evict the least-recently-used session when `--max-sessions` is full on
+    /// `--transport pipe` instead of returning an error.
+    #[arg(long)]
+    evict_lru: bool,
+
     /// Enable the debugger tools. WARNING: debugging executes the target binary.
     #[arg(long)]
     allow_debug: bool,
@@ -300,6 +311,8 @@ async fn main() -> anyhow::Result<()> {
         default_format: cli.default_format.into(),
         tool_profile: cli.tool_profile.into(),
         disabled_tools: cli.disabled_tools.clone(),
+        guard_raw: cli.guard_raw,
+        evict_lru: cli.evict_lru,
         ..Default::default()
     };
 
