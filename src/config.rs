@@ -166,6 +166,16 @@ pub struct ServerConfig {
     pub tool_profile: ToolProfile,
     /// Explicit tool names removed from `tools/list` and refused if called.
     pub disabled_tools: Vec<String>,
+    /// Guard raw `command`/`command_json`/`command_batch` against timeout-prone
+    /// patterns (`aaa`/`aaaa`, `pdg`/`pdd` `@@` iterators, `;`-chained
+    /// decompilers, `af`/`aa` + `pdg` chains, single-line `*j~` line-greps,
+    /// and oversized-CFG `pdg` calls). Disabled by default for passthrough
+    /// backwards compatibility.
+    pub guard_raw: bool,
+    /// Evict the least-recently-used session when `max_sessions` is reached on
+    /// `Transport::Pipe` with `new_session: true` instead of failing with
+    /// `NotPermitted`. Useful for long-lived shared Streamable HTTP daemons.
+    pub evict_lru: bool,
 }
 
 impl Default for ServerConfig {
@@ -192,6 +202,8 @@ impl Default for ServerConfig {
             default_format: OutputFormat::Json,
             tool_profile: ToolProfile::Full,
             disabled_tools: Vec::new(),
+            guard_raw: false,
+            evict_lru: false,
         }
     }
 }

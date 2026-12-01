@@ -1308,21 +1308,13 @@ pub fn check_decompile_cfg_guard(
     None
 }
 
-/// Return `true` if a raw Rizin command line contains a `Po <project>` load
-/// subcommand (respecting single/double quotes across `;`-chained segments).
-pub fn contains_project_load(cmd: &str) -> bool {
+/// Split a Rizin command string on `;` outside single- and double-quoted literals.
+pub fn split_rz_semicolons(cmd: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
     let mut start = 0usize;
-
-    let check_seg = |seg: &str| -> bool {
-        let s = seg.trim_start();
-        if let Some(rest) = s.strip_prefix("Po") {
-            return rest.starts_with(char::is_whitespace);
-        }
-        false
-    };
 
     for (idx, ch) in cmd.char_indices() {
         if escaped {
@@ -1342,13 +1334,312 @@ pub fn contains_project_load(cmd: &str) -> bool {
             continue;
         }
         if ch == ';' && !in_single && !in_double {
-            if check_seg(&cmd[start..idx]) {
-                return true;
-            }
+            parts.push(&cmd[start..idx]);
             start = idx + 1;
         }
     }
-    check_seg(&cmd[start..])
+    parts.push(&cmd[start..]);
+    parts
+}
+
+/// Return `true` if a raw Rizin command line contains a `Po <project>` load
+/// subcommand (respecting single/double quotes across `;`-chained segments).
+pub fn contains_project_load(cmd: &str) -> bool {
+    split_rz_semicolons(cmd).into_iter().any(|seg| {
+        let s = seg.trim_start();
+        s.strip_prefix("Po")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    })
+}
+
+/// Return the unquoted argument prefix of `seg` following `head_len` up to the
+/// first unquoted `@` (trimmed).
+fn cmd_arg_before_at(seg: &str, head_len: usize) -> &str {
+    let rest = &seg[head_len..];
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if ch == '@' && !in_single && !in_double {
+            return rest[..idx].trim();
+        }
+    }
+    rest.trim()
+}
+
+/// Return `true` if a segment contains an unquoted `@@` foreach iterator.
+fn has_unquoted_foreach(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_double && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if b == b'@' && !in_single && !in_double && i + 1 < bytes.len() && bytes[i + 1] == b'@' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Return `true` if a raw Rizin command (or any `;`-chained subcommand) mutates
+/// analysis, annotations, flags, types, or bytes and should be recorded in an
+/// active `.rz` journal.
+///
+/// Project load/save (`Po`/`Ps`), help (`?`), and read-only listing/JSON
+/// queries are excluded so journal replay remains idempotent.
+pub fn is_mutating_raw_command(cmd: &str) -> bool {
+    const ZERO_ARG_MUTATORS: &[&str] = &[
+        "aa", "aaa", "aaaa", "aac", "aaf", "aar", "aal", "aalr", "af", "af-", "afr", "CC-",
+    ];
+    const ARG_MUTATORS: &[&str] = &[
+        "ab", "ac", "af+", "afn", "afs", "afvd", "afvn", "afvs", "afvt", "ax", "ax-", "CC", "CC+",
+        "CCa", "CCu", "CL", "f", "f+", "f-", "fn", "fr", "fs", "t", "t-", "td", "tk", "tl", "to",
+        "w", "wa", "wai", "wao", "wf", "wo", "ws", "wv", "wx", "wz",
+    ];
+
+    for raw_seg in split_rz_semicolons(cmd) {
+        let s = raw_seg.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let head = s
+            .split(|c: char| c.is_whitespace() || matches!(c, '@' | '"' | '\''))
+            .next()
+            .unwrap_or("");
+        if head.is_empty() || head.ends_with('?') {
+            continue;
+        }
+        if ZERO_ARG_MUTATORS.contains(&head) {
+            let arg = cmd_arg_before_at(s, head.len());
+            if arg.starts_with('?') {
+                continue;
+            }
+            return true;
+        }
+        if (head.starts_with("f-") || head.starts_with("t-")) && !head.ends_with('?') {
+            return true;
+        }
+        if ARG_MUTATORS.contains(&head) {
+            let arg = cmd_arg_before_at(s, head.len());
+            if arg.is_empty() || arg.starts_with('?') || arg.starts_with('~') {
+                continue;
+            }
+            if head == "t" && !arg.contains('=') {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn is_decompiler_head(head: &str) -> bool {
+    (head.starts_with("pdg") || head.starts_with("pdd"))
+        && head.bytes().all(|b| b.is_ascii_alphabetic() || b == b'*')
+}
+
+fn is_analysis_define_head(head: &str) -> bool {
+    (head.starts_with("aa") && head.len() >= 2 && head.bytes().all(|b| b.is_ascii_alphabetic()))
+        || matches!(head, "af" | "af+" | "afr")
+}
+
+/// Enforce opt-in `--guard-raw` policy against timeout- and noise-prone raw
+/// command patterns. Returns `Some(reason)` when the command is refused.
+pub fn validate_raw_command_guard(cmd: &str) -> Option<String> {
+    const SINGLE_LINE_JSON_CMDS: &[&str] = &[
+        "aflj", "izj", "izzj", "iij", "isj", "iSj", "iEj", "iej", "axtj", "axfj", "afxj", "flj",
+        "CClj", "afvlj", "pdfj", "pdrj", "pdj", "omlj",
+    ];
+
+    let mut decompiler_count = 0usize;
+    let mut has_analysis_define = false;
+
+    for raw_seg in split_rz_semicolons(cmd) {
+        let s = raw_seg.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let head = s
+            .split(|c: char| c.is_whitespace() || matches!(c, '@' | '~' | '|' | '"' | '\''))
+            .next()
+            .unwrap_or("");
+        if head.is_empty() || head.ends_with('?') {
+            continue;
+        }
+
+        // 1. Bare `aaa` / `aaaa` full auto-analysis stalls large binaries.
+        if head.len() >= 3 && head.bytes().all(|b| b == b'a') {
+            return Some(
+                "raw `aaa`/`aaaa` is blocked under --guard-raw to prevent long timeouts; \
+                 use the `analyze` tool (level=\"basic\") or targeted `af @ <addr>`"
+                    .into(),
+            );
+        }
+
+        // 2. Line-grepping (`~`) single-line JSON `*j` output.
+        if SINGLE_LINE_JSON_CMDS.contains(&head) && s[head.len()..].contains('~') {
+            return Some(format!(
+                "line-grepping single-line JSON (`{head}~...`) is blocked under --guard-raw; \
+                 use `sql_query` or structured paginated tools instead"
+            ));
+        }
+
+        // 3. Decompiler commands (`pdg*`, `pdd*`).
+        if is_decompiler_head(head) {
+            if has_unquoted_foreach(s) {
+                return Some(
+                    "decompiler `@@` foreach iterators (`pdg`/`pdd @@ ...`) are blocked under \
+                     --guard-raw; use `decompile` or `decompile_batch` on targeted addresses"
+                        .into(),
+                );
+            }
+            decompiler_count += 1;
+        } else if is_analysis_define_head(head) {
+            has_analysis_define = true;
+        }
+    }
+
+    if decompiler_count > 1 {
+        return Some(
+            "chaining multiple decompiler commands via `;` is blocked under --guard-raw; \
+             use `decompile` or `decompile_batch` instead"
+                .into(),
+        );
+    }
+    if decompiler_count >= 1 && has_analysis_define {
+        return Some(
+            "chaining function analysis (`af`/`aa*`) with decompilation (`pdg`/`pdd`) via `;` \
+             is blocked under --guard-raw; use `decompile` or `decompile_batch` (which \
+             auto-runs `af` and enforces CFG complexity guards)"
+                .into(),
+        );
+    }
+    None
+}
+
+/// If `cmd` contains a single `pdg*` invocation, return its target location
+/// (`Some("")` for current seek, or `Some("<target>")` for `@ <target>` /
+/// preceding `s <addr>`). Returns `None` if `cmd` does not invoke `pdg*`.
+pub fn extract_single_pdg_target(cmd: &str) -> Option<String> {
+    let mut last_seek = String::new();
+    let mut found: Option<String> = None;
+
+    for raw_seg in split_rz_semicolons(cmd) {
+        let s = raw_seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let head = s
+            .split(|c: char| c.is_whitespace() || matches!(c, '@' | '~' | '|' | '"' | '\''))
+            .next()
+            .unwrap_or("");
+        if head == "s" {
+            let arg = s[1..].trim();
+            if let Some(tok) = arg.split(|c: char| c.is_whitespace() || c == '~').next()
+                && !tok.is_empty()
+            {
+                last_seek = tok.to_string();
+            }
+            continue;
+        }
+        if head.starts_with("pdg")
+            && !head.ends_with('?')
+            && head.bytes().all(|b| b.is_ascii_alphabetic() || b == b'*')
+        {
+            if found.is_some() {
+                return None;
+            }
+            let target = extract_at_target(s).unwrap_or_else(|| last_seek.clone());
+            found = Some(target);
+        }
+    }
+    found
+}
+
+fn extract_at_target(seg: &str) -> Option<String> {
+    let bytes = seg.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_double && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if b == b'@' && !in_single && !in_double {
+            if i + 1 < bytes.len() && matches!(bytes[i + 1], b'@' | b'!' | b'e') {
+                i += 2;
+                continue;
+            }
+            let rest = seg[i + 1..].trim_start();
+            let tok = rest
+                .split(|c: char| c.is_whitespace() || matches!(c, '~' | '|' | ';'))
+                .next()
+                .unwrap_or("");
+            if !tok.is_empty() {
+                return Some(tok.to_string());
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1377,6 +1668,58 @@ mod tests {
         assert!(!contains_project_load("Poo /tmp/sample.rzdb"));
         assert!(!contains_project_load("Ps /tmp/sample.rzdb"));
         assert!(!contains_project_load("CCu \"note; Po fake\" @ 0x1000"));
+    }
+
+    #[test]
+    fn mutating_raw_command_and_guard_rules() {
+        // Mutating raw commands recorded to `.rz` journals.
+        assert!(is_mutating_raw_command("afn decrypt_cfg @ 0x401000"));
+        assert!(is_mutating_raw_command("CCu base64:aGVsbG8= @ 0x401000"));
+        assert!(is_mutating_raw_command("f+ mw.key 16 @ 0x402000"));
+        assert!(is_mutating_raw_command("af @ 0x401000"));
+        assert!(is_mutating_raw_command("wx 9090 @ 0x401000"));
+        assert!(is_mutating_raw_command("t foo=int"));
+        assert!(is_mutating_raw_command("s 0x401000; afn my_fn"));
+
+        // Read-only / query / project commands must not be journaled.
+        assert!(!is_mutating_raw_command("aflj"));
+        assert!(!is_mutating_raw_command("pdf @ 0x401000"));
+        assert!(!is_mutating_raw_command("CC @ 0x401000"));
+        assert!(!is_mutating_raw_command("f?"));
+        assert!(!is_mutating_raw_command("af?"));
+        assert!(!is_mutating_raw_command("t"));
+        assert!(!is_mutating_raw_command("Po /tmp/p.rzdb"));
+        assert!(!is_mutating_raw_command("Ps /tmp/p.rzdb"));
+        assert!(!is_mutating_raw_command("# afn commented_out @ 0x1000"));
+
+        // --guard-raw refusals.
+        assert!(validate_raw_command_guard("aaa").is_some());
+        assert!(validate_raw_command_guard("s entry0; aaaa").is_some());
+        assert!(validate_raw_command_guard("pdg @@ fcn.*").is_some());
+        assert!(validate_raw_command_guard("pdg @ 0x1000; pdg @ 0x2000").is_some());
+        assert!(validate_raw_command_guard("af @ 0x1000; pdg @ 0x1000").is_some());
+        assert!(validate_raw_command_guard("aflj~main").is_some());
+        assert!(validate_raw_command_guard("izj~http").is_some());
+
+        // Valid raw commands pass --guard-raw.
+        assert!(validate_raw_command_guard("aa").is_none());
+        assert!(validate_raw_command_guard("af @ 0x401000").is_none());
+        assert!(validate_raw_command_guard("pdg @ 0x401000").is_none());
+        assert!(validate_raw_command_guard("afl~main").is_none());
+        assert!(validate_raw_command_guard("CCu \"aaa; pdg @@ x\" @ 0x1000").is_none());
+
+        // Single pdg target extraction.
+        assert_eq!(
+            extract_single_pdg_target("pdg @ 0x401000").as_deref(),
+            Some("0x401000")
+        );
+        assert_eq!(
+            extract_single_pdg_target("s sym.main; pdgj").as_deref(),
+            Some("sym.main")
+        );
+        assert_eq!(extract_single_pdg_target("pdg").as_deref(), Some(""));
+        assert_eq!(extract_single_pdg_target("aflj"), None);
+        assert_eq!(extract_single_pdg_target("pdg @ a; pdg @ b"), None);
     }
 
     #[test]

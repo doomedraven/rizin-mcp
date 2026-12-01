@@ -116,6 +116,34 @@ const TRAP_HINTS: &[(&str, &str)] = &[
         "psw",
         "Use `psw @ <addr>` / `pswj @ <addr>` to read UTF-16LE wide strings.",
     ),
+    (
+        "psz",
+        "In Rizin 0.10, `psz`/`pszj` is replaced by `ps`/`psj @ <addr>`.",
+    ),
+    (
+        "e asm.var.sub",
+        "Legacy radare2 `asm.var.sub` is renamed to `asm.sub.var` in Rizin 0.10 (use `e asm.sub.var=true`).",
+    ),
+    (
+        "el",
+        "Bare `e` / `e~` does not list config variables in Rizin 0.10; use `el` or `el~<filter>`.",
+    ),
+    (
+        "acl",
+        "Bare `ac` / `acj` does not list classes in Rizin (`ac <name>` adds a class); use `acl` / `aclj`.",
+    ),
+    (
+        "flj",
+        "Legacy JSON list commands `fj`/`CCj`/`afvj`/`axj`/`dbj` are `flj`/`CClj`/`afvlj`/`axlj`/`dblj` in Rizin 0.10.",
+    ),
+    (
+        "CCa",
+        "Legacy `CCa <addr> <text>` is replaced by `CCu \"<text>\" @ <addr>` (or `CCu base64:<b64> @ <addr>`).",
+    ),
+    (
+        "axff",
+        "Legacy `axff`/`axffj` is replaced by `afx`/`afxj @ <func>` in Rizin 0.10.",
+    ),
 ];
 
 /// Return relevant radare2-to-Rizin trap hints matching `query`, if any.
@@ -132,6 +160,82 @@ pub fn lookup_trap_hints(query: &str) -> Vec<&'static str> {
         }
     }
     hints
+}
+
+/// Match a failing raw Rizin command against common radare2-to-Rizin 0.10
+/// syntax traps and return a single actionable hint, if applicable.
+pub fn lookup_trap_hint_for_command(cmd: &str) -> Option<&'static str> {
+    for raw_seg in crate::util::split_rz_semicolons(cmd) {
+        let s = raw_seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let head = s
+            .split(|c: char| c.is_whitespace() || matches!(c, '@' | '~' | '|' | '"' | '\''))
+            .next()
+            .unwrap_or("");
+        if head == "e" {
+            let after_e = s[1..].trim_start();
+            if after_e.is_empty() || after_e.starts_with('~') {
+                return Some(
+                    "Bare `e` / `e~` does not list config variables in Rizin 0.10; use `el` or `el~<filter>`.",
+                );
+            }
+            if after_e.starts_with("asm.var.sub") {
+                return Some(
+                    "Legacy radare2 `asm.var.sub` is renamed to `asm.sub.var` in Rizin 0.10 (use `e asm.sub.var=true`).",
+                );
+            }
+            if after_e.starts_with("bin.relocs.apply") {
+                return Some(
+                    "In Rizin, relocation patching is `e bin.relocs=true` (not radare2 `bin.relocs.apply`).",
+                );
+            }
+        }
+        if matches!(head, "ac" | "acj") {
+            let rest = s[head.len()..].trim_start();
+            if rest.is_empty() || rest.starts_with('~') || rest.starts_with('@') {
+                return Some(
+                    "Bare `ac` / `acj` does not list classes in Rizin (`ac <name>` adds a class); use `acl` / `aclj`.",
+                );
+            }
+        }
+        match head {
+            "agj" | "agfj" | "agfJ" => {
+                return Some(
+                    "Rizin CFG JSON is `agf j @ <addr>` (with a space before `j`), not `agj`/`agfj`.",
+                );
+            }
+            "axff" | "axffj" => {
+                return Some(
+                    "Legacy `axff`/`axffj` is replaced by `afx`/`afxj @ <func>` in Rizin 0.10.",
+                );
+            }
+            "psz" | "pszj" => {
+                return Some("In Rizin 0.10, `psz`/`pszj` is replaced by `ps`/`psj @ <addr>`.");
+            }
+            "fj" | "CCj" | "afvj" | "axj" | "dbj" => {
+                return Some(
+                    "Legacy JSON list commands `fj`/`CCj`/`afvj`/`axj`/`dbj` are `flj`/`CClj`/`afvlj`/`axlj`/`dblj` in Rizin 0.10.",
+                );
+            }
+            "CCa" => {
+                return Some(
+                    "Legacy `CCa <addr> <text>` is replaced by `CCu \"<text>\" @ <addr>` (or `CCu base64:<b64> @ <addr>`).",
+                );
+            }
+            "afvn" => {
+                return Some(
+                    "Rizin `afvn` argument order is `afvn <new_name> <old_name> @ <addr>` (new name first).",
+                );
+            }
+            "/cj" => {
+                return Some("Rizin cryptographic constant search is `/cmj` (not radare2 `/cj`).");
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Maximum size of a local `rizin-analysis/SKILL.md` file read into memory.
@@ -222,6 +326,25 @@ mod tests {
         assert!(!lookup_trap_hints("agj").is_empty());
         assert!(!lookup_trap_hints("bin.relocs.apply").is_empty());
         assert!(lookup_trap_hints("zzz_nonexistent_cmd_xyz").is_empty());
+
+        assert!(lookup_trap_hint_for_command("e").is_some());
+        assert!(lookup_trap_hint_for_command("e~asm").is_some());
+        assert!(lookup_trap_hint_for_command("e asm.var.sub=true").is_some());
+        assert!(lookup_trap_hint_for_command("e bin.relocs.apply=true").is_some());
+        assert!(lookup_trap_hint_for_command("ac~Foo").is_some());
+        assert!(lookup_trap_hint_for_command("agj @ entry0").is_some());
+        assert!(lookup_trap_hint_for_command("axffj @ main").is_some());
+        assert!(lookup_trap_hint_for_command("psz @ 0x1000").is_some());
+        assert!(lookup_trap_hint_for_command("fj").is_some());
+        assert!(lookup_trap_hint_for_command("CCa 0x1000 hello").is_some());
+
+        // Valid Rizin 0.10 commands must not trigger false-positive trap hints.
+        assert!(lookup_trap_hint_for_command("el~asm").is_none());
+        assert!(lookup_trap_hint_for_command("e asm.sub.var=true").is_none());
+        assert!(lookup_trap_hint_for_command("ac MyClass").is_none());
+        assert!(lookup_trap_hint_for_command("acl").is_none());
+        assert!(lookup_trap_hint_for_command("ps @ 0x1000").is_none());
+        assert!(lookup_trap_hint_for_command("flj").is_none());
     }
 
     #[test]

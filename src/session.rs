@@ -214,6 +214,9 @@ struct ReuseKey {
 struct ManagedSession {
     id: String,
     reuse_key: Option<ReuseKey>,
+    /// Monotonic usage sequence updated on open, reuse, and command dispatch
+    /// so `--evict-lru` evicts the least-recently-used session deterministically.
+    last_used_seq: AtomicU64,
     inner: Mutex<Slot>,
     /// Lease-scoped persistent Python 3 REPL workers (`lease_id` or `"default"`).
     /// Stored outside `inner` so Python `rz.*` callbacks into `SessionManager`
@@ -309,6 +312,7 @@ pub struct SessionManager {
     pool: RwLock<PoolState>,
     next_id: AtomicU64,
     next_lease: AtomicU64,
+    use_seq: AtomicU64,
 }
 
 /// Information returned after successfully opening or attaching to a session.
@@ -322,6 +326,9 @@ pub struct OpenInfo {
     pub lease_count: usize,
     /// Whether an existing live session was reused instead of spawning a new one.
     pub reused: bool,
+    /// Session ID evicted under `--evict-lru` to make room for this open, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evicted_session_id: Option<String>,
     /// The opened path or URI.
     pub file: String,
     /// Bound `.rzdb` project file path, if any.
@@ -426,7 +433,12 @@ impl SessionManager {
             pool: RwLock::new(PoolState::default()),
             next_id: AtomicU64::new(1),
             next_lease: AtomicU64::new(1),
+            use_seq: AtomicU64::new(1),
         }
+    }
+
+    fn next_use_seq(&self) -> u64 {
+        self.use_seq.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Access the configuration.
@@ -839,6 +851,9 @@ impl SessionManager {
             if let Some(managed) = existing {
                 let mut slot = managed.inner.lock().await;
                 if slot.session.as_ref().is_some_and(|s| s.backend.is_alive()) {
+                    managed
+                        .last_used_seq
+                        .store(self.next_use_seq(), Ordering::Relaxed);
                     let lease_id = self.alloc_lease_id();
                     slot.leases.insert(lease_id.clone(), client_label);
                     let lease_count = slot.leases.len();
@@ -854,6 +869,7 @@ impl SessionManager {
                         lease_id,
                         lease_count,
                         reused: true,
+                        evicted_session_id: None,
                         file: sess.file.clone(),
                         project: sess.project.clone(),
                         journal_path: slot
@@ -881,18 +897,53 @@ impl SessionManager {
             live_count + 1
         };
 
+        let mut evicted_session_id: Option<String> = None;
         if resulting_count > self.effective_max_sessions() {
-            return Err(RizinError::NotPermitted(
-                match self.config.transport {
-                    Transport::Api => {
-                        "multiple concurrent sessions require --transport pipe (the in-process api backend supports one live core at a time)".into()
+            if self.config.transport == Transport::Pipe && self.config.evict_lru {
+                let victim_id = {
+                    let pool = self.pool.read().await;
+                    pool.sessions
+                        .values()
+                        .min_by_key(|m| {
+                            (
+                                m.inner.try_lock().is_err(),
+                                m.last_used_seq.load(Ordering::Relaxed),
+                            )
+                        })
+                        .map(|m| m.id.clone())
+                };
+                if let Some(vid) = victim_id {
+                    let removed = {
+                        let mut pool = self.pool.write().await;
+                        pool.remove(&vid)
+                    };
+                    if let Some(victim) = removed {
+                        tracing::warn!(
+                            evicted_session_id = %victim.id,
+                            max_sessions = self.effective_max_sessions(),
+                            "evicting least-recently-used session to satisfy --evict-lru"
+                        );
+                        {
+                            let mut slot = victim.inner.lock().await;
+                            slot.end("evicted (LRU max_sessions)".into());
+                        }
+                        victim.repls.lock().await.clear();
+                        evicted_session_id = Some(victim.id.clone());
                     }
-                    Transport::Pipe => format!(
-                        "maximum concurrent sessions ({}) reached; close an existing session or raise --max-sessions",
-                        self.effective_max_sessions()
-                    ),
-                },
-            ));
+                }
+            } else {
+                return Err(RizinError::NotPermitted(
+                    match self.config.transport {
+                        Transport::Api => {
+                            "multiple concurrent sessions require --transport pipe (the in-process api backend supports one live core at a time)".into()
+                        }
+                        Transport::Pipe => format!(
+                            "maximum concurrent sessions ({}) reached; close an existing session, raise --max-sessions, or pass --evict-lru",
+                            self.effective_max_sessions()
+                        ),
+                    },
+                ));
+            }
         }
 
         // Tear down the replaced active session BEFORE spawning the new backend
@@ -1028,6 +1079,7 @@ impl SessionManager {
         let managed = Arc::new(ManagedSession {
             id: session_id.clone(),
             reuse_key,
+            last_used_seq: AtomicU64::new(self.next_use_seq()),
             inner: Mutex::new(Slot {
                 session: Some(session),
                 ended: None,
@@ -1059,6 +1111,7 @@ impl SessionManager {
             lease_id,
             lease_count: 1,
             reused: false,
+            evicted_session_id,
             file: path.to_string(),
             project,
             journal_path: journal_path_str,
@@ -1203,20 +1256,29 @@ impl SessionManager {
         };
         let requested = session_id.or(scoped.as_deref());
         let pool = self.pool.read().await;
-        match requested {
+        let resolved = match requested {
             Some(id) => match pool.sessions.get(id) {
-                Some(entry) => Ok(Some(entry.clone())),
-                None => Err(RizinError::InvalidArgument {
-                    arg: id.to_string(),
-                    reason: "unknown session_id; call list_sessions to see open sessions".into(),
-                }),
+                Some(entry) => Some(entry.clone()),
+                None => {
+                    return Err(RizinError::InvalidArgument {
+                        arg: id.to_string(),
+                        reason: "unknown session_id; call list_sessions to see open sessions"
+                            .into(),
+                    });
+                }
             },
-            None => Ok(pool
+            None => pool
                 .active
                 .as_deref()
                 .and_then(|id| pool.sessions.get(id))
-                .cloned()),
+                .cloned(),
+        };
+        if let Some(ref entry) = resolved {
+            entry
+                .last_used_seq
+                .store(self.next_use_seq(), Ordering::Relaxed);
         }
+        Ok(resolved)
     }
 
     /// Close the active session unconditionally (legacy single-session helper).
