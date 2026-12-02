@@ -176,6 +176,12 @@ pub struct ServerConfig {
     /// `Transport::Pipe` with `new_session: true` instead of failing with
     /// `NotPermitted`. Useful for long-lived shared Streamable HTTP daemons.
     pub evict_lru: bool,
+    /// Redact suspected LLM prompt-injection bait and cap oversized string
+    /// values in text/JSON tool responses (`list_strings`, `exports`,
+    /// `decompile`, `disassemble`, `sql_query`, string `search_memory`, and raw
+    /// text/JSON commands), while leaving raw hex/memory tools untouched.
+    /// Disabled by default for backwards compatibility.
+    pub sanitize_prompt_bait: bool,
 }
 
 impl Default for ServerConfig {
@@ -204,6 +210,7 @@ impl Default for ServerConfig {
             disabled_tools: Vec::new(),
             guard_raw: false,
             evict_lru: false,
+            sanitize_prompt_bait: false,
         }
     }
 }

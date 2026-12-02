@@ -481,7 +481,7 @@ pub fn build_triage_summary_from_json(
         })
         .collect();
 
-    serde_json::json!({
+    let mut summary = serde_json::json!({
         "counts": {
             "functions": funcs.len(),
             "strings": strings.len(),
@@ -492,7 +492,11 @@ pub fn build_triage_summary_from_json(
         "sections": sec_cards,
         "suspicious_imports": suspicious_imports,
         "top_functions": top_functions,
-    })
+    });
+    if let Some(warnings) = crate::anti_llm::collect_anti_llm_warnings(sections, strings) {
+        summary["anti_llm_warnings"] = warnings;
+    }
+    summary
 }
 
 /// Validate a C type/struct name for Rizin's `tp <type> @ <addr>`.

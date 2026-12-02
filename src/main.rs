@@ -57,6 +57,11 @@ struct Cli {
     #[arg(long)]
     evict_lru: bool,
 
+    /// Redact suspected LLM prompt-injection bait in text/string/decompiler/SQL
+    /// tool outputs while preserving raw hex dumps and memory reads.
+    #[arg(long)]
+    sanitize_prompt_bait: bool,
+
     /// Enable the debugger tools. WARNING: debugging executes the target binary.
     #[arg(long)]
     allow_debug: bool,
@@ -313,6 +318,7 @@ async fn main() -> anyhow::Result<()> {
         disabled_tools: cli.disabled_tools.clone(),
         guard_raw: cli.guard_raw,
         evict_lru: cli.evict_lru,
+        sanitize_prompt_bait: cli.sanitize_prompt_bait,
         ..Default::default()
     };
 
