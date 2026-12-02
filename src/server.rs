@@ -347,6 +347,21 @@ impl RizinServer {
         result
     }
 
+    fn maybe_sanitize_json(&self, mut value: Value, max_string_chars: usize) -> Value {
+        if self.manager.config().sanitize_prompt_bait {
+            crate::anti_llm::sanitize_json_value(&mut value, max_string_chars);
+        }
+        value
+    }
+
+    fn maybe_sanitize_text(&self, text: String, max_line_chars: usize) -> String {
+        if self.manager.config().sanitize_prompt_bait {
+            crate::anti_llm::redact_prompt_bait_text(&text, max_line_chars).0
+        } else {
+            text
+        }
+    }
+
     /// Guard used by the write tools.
     async fn ensure_write(&self) -> Result<(), ErrorData> {
         if !self.manager.config().allow_write {
@@ -1282,11 +1297,17 @@ impl RizinServer {
             .unwrap_or(crate::sqlite::DEFAULT_MAX_ROWS);
             let refresh = p.refresh.unwrap_or(false);
             let format_hex = p.format_hex.unwrap_or(true);
-            let value = self
+            let mut value = self
                 .manager
                 .sql_query(&statements, max_rows, refresh, format_hex)
                 .await
                 .mcp()?;
+            if self.manager.config().sanitize_prompt_bait {
+                crate::anti_llm::sanitize_sql_result(
+                    &mut value,
+                    crate::anti_llm::DEFAULT_MAX_STRING_CHARS,
+                );
+            }
             let fmt = p.format.unwrap_or(self.manager.config().default_format);
             if fmt == OutputFormat::Text {
                 let text = crate::sqlite::format_sql_text(&value);
@@ -1487,7 +1508,7 @@ impl RizinServer {
     ) -> Result<CallToolResult, ErrorData> {
         self.ensure_raw()?;
         self.enforce_raw_command_guard(&p.command).await?;
-        let out = self.manager.exec(&p.command).await.mcp()?;
+        let mut out = self.manager.exec(&p.command).await.mcp()?;
         // A pipe to Rizin before 0.10 reports no status, so a command that
         // printed nothing but an error is taken as failed.
         let legacy_failure = out.status == CmdStatus::Unknown
@@ -1501,6 +1522,14 @@ impl RizinServer {
             }
             if contains_project_load(&p.command) {
                 let _ = self.manager.reapply_agent_config().await;
+            }
+            if self.manager.config().sanitize_prompt_bait {
+                out.output = crate::anti_llm::sanitize_raw_rz_output(
+                    &p.command,
+                    &out.output,
+                    crate::anti_llm::DEFAULT_MAX_STRING_CHARS,
+                )
+                .0;
             }
             // A command can succeed and still say something the caller needs,
             // e.g. the warnings of `ihj`.
@@ -1573,7 +1602,7 @@ impl RizinServer {
     ) -> Result<CallToolResult, ErrorData> {
         self.ensure_raw()?;
         self.enforce_raw_command_guard(&p.command).await?;
-        let value = match self.manager.cmdj(&p.command).await {
+        let mut value = match self.manager.cmdj(&p.command).await {
             Ok(v) => v,
             Err(e) => {
                 let mut err = e.to_error_data();
@@ -1583,6 +1612,14 @@ impl RizinServer {
                 return Err(err);
             }
         };
+        if self.manager.config().sanitize_prompt_bait
+            && crate::anti_llm::should_sanitize_raw_cmd(&p.command)
+        {
+            crate::anti_llm::sanitize_json_value(
+                &mut value,
+                crate::anti_llm::DEFAULT_MAX_STRING_CHARS,
+            );
+        }
         if is_mutating_raw_command(&p.command) {
             self.manager.record(p.command.trim().to_string()).await;
         } else {
@@ -1644,7 +1681,7 @@ impl RizinServer {
                 continue;
             }
             match self.manager.exec(cmd).await {
-                Ok(out) => {
+                Ok(mut out) => {
                     let legacy_fail = out.status == CmdStatus::Unknown
                         && out.output.trim().is_empty()
                         && out.messages.iter().any(|m| m.starts_with("ERROR"));
@@ -1664,6 +1701,14 @@ impl RizinServer {
                         }
                     } else {
                         fail_count += 1;
+                    }
+                    if self.manager.config().sanitize_prompt_bait {
+                        out.output = crate::anti_llm::sanitize_raw_rz_output(
+                            cmd,
+                            &out.output,
+                            crate::anti_llm::DEFAULT_MAX_STRING_CHARS,
+                        )
+                        .0;
                     }
                     let mut entry = json!({
                         "command": cmd,
@@ -1747,7 +1792,8 @@ impl RizinServer {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn binary_info(&self) -> Result<CallToolResult, ErrorData> {
-        Ok(self.json_result(self.manager.cmdj("ij").await.mcp()?))
+        let info = self.maybe_sanitize_json(self.manager.cmdj("ij").await.mcp()?, 0);
+        Ok(self.json_result(info))
     }
 
     /// Entry points (`iej`).
@@ -1819,7 +1865,8 @@ impl RizinServer {
         &self,
         Parameters(p): Parameters<PageParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(self.listing(self.manager.cmdj("iEj").await.mcp()?, &p))
+        let vals = self.maybe_sanitize_json(self.manager.cmdj("iEj").await.mcp()?, 0);
+        Ok(self.listing(vals, &p))
     }
 
     /// Symbols (`isj`).
@@ -1831,7 +1878,8 @@ impl RizinServer {
         &self,
         Parameters(p): Parameters<PageParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(self.listing(self.manager.cmdj("isj").await.mcp()?, &p))
+        let vals = self.maybe_sanitize_json(self.manager.cmdj("isj").await.mcp()?, 0);
+        Ok(self.listing(vals, &p))
     }
 
     /// Linked libraries (`ilj`).
@@ -1869,7 +1917,11 @@ impl RizinServer {
         Parameters(p): Parameters<StringsParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let cmd = if p.all.unwrap_or(true) { "izzj" } else { "izj" };
-        Ok(self.listing(self.manager.cmdj(cmd).await.mcp()?, &p.page))
+        let vals = self.maybe_sanitize_json(
+            self.manager.cmdj(cmd).await.mcp()?,
+            crate::anti_llm::DEFAULT_MAX_STRING_CHARS,
+        );
+        Ok(self.listing(vals, &p.page))
     }
 
     /// Flags (`fj`), optionally restricted to one flag space.
@@ -2181,6 +2233,7 @@ impl RizinServer {
                 .to_error_data());
             }
         }
+        let ops = self.maybe_sanitize_json(ops, 0);
         let fmt = p.format.unwrap_or(self.manager.config().default_format);
         if fmt == OutputFormat::Text {
             let slice = ops.as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -2242,7 +2295,8 @@ impl RizinServer {
             .to_error_data());
         }
 
-        let mut func = self.manager.cmdj(&format!("pdfj{suffix}")).await.mcp()?;
+        let mut func =
+            self.maybe_sanitize_json(self.manager.cmdj(&format!("pdfj{suffix}")).await.mcp()?, 0);
         let fmt = p.format.unwrap_or(self.manager.config().default_format);
         if let Some(Value::Array(mut ops)) = func.get_mut("ops").map(Value::take) {
             if start_bound.is_some() || end_bound.is_some() {
@@ -2334,6 +2388,7 @@ impl RizinServer {
                 force_decompile,
             })
             .await?;
+        let code = self.maybe_sanitize_text(code, 0);
         Ok(self.text_result_meta(code, meta))
     }
 
@@ -2399,6 +2454,7 @@ impl RizinServer {
                 .await
             {
                 Ok((code, mut meta)) => {
+                    let code = self.maybe_sanitize_text(code, 0);
                     ok_count += 1;
                     if let Some(obj) = meta.as_object_mut() {
                         obj.insert("address".into(), json!(addr));
@@ -3609,13 +3665,16 @@ impl RizinServer {
         }
 
         self.enrich_search_hits(&mut hits).await;
-        let summary = json!({
+        let mut summary = json!({
             "mode": mode,
             "query": query,
             "hit_count": hits.len(),
             "truncated": truncated,
             "hits": hits,
         });
+        if mode == "string" {
+            summary = self.maybe_sanitize_json(summary, crate::anti_llm::DEFAULT_MAX_STRING_CHARS);
+        }
         let fmt = p.format.unwrap_or(self.manager.config().default_format);
         if fmt == OutputFormat::Text {
             let text = format_search_memory_text(

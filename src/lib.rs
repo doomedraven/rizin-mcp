@@ -38,6 +38,7 @@
 //!
 //! This crate is licensed under the GNU Lesser General Public License v3.0 or later.
 
+pub mod anti_llm;
 pub mod backend;
 pub mod config;
 pub mod docs;

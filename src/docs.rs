@@ -16,7 +16,7 @@ pub const WORKFLOW_DOC: &str = r#"# Rizin MCP Workflow Guide
 - Optional per-call overrides accepted by any tool: `session_id`, `timeout_secs` (`1..=--command-timeout`), and `max_output_bytes` (`256..=--max-output-bytes`).
 
 ## 2. Recommended Analysis Flow
-1. **Triage**: Open with `include_summary=true` and query structure via `sql_query` (views: `v_function_hotspots`, `v_string_xrefs`, `v_import_xrefs`, `v_callgraph`).
+1. **Triage**: Open with `include_summary=true` and query structure via `sql_query` (views: `v_function_hotspots`, `v_reachable_functions`, `v_string_xrefs`, `v_import_xrefs`, `v_callgraph`).
 2. **Inspect**: Use `decompile` / `decompile_batch` (`start_line`/`end_line`, `include_line_prefix=true`, `include_callees=true`), `disassemble_function` (`format="text"`, `start_addr`/`end_addr`), `hexdump` (`format="text"` with `omlj` unmapped `??` markers), `view_memory` (`auto|code|data|strings|struct`), and `search_memory` (`hex|value|string|crypto|xor` with UTF-16LE and containing-function enrichment).
 3. **Annotate**: Apply bulk renames, comments, variable renames, signatures, collision-safe `f+` flags, or a `.rz` script in one call via `annotate_batch(..., save=true)`.
 4. **Syntax lookup**: Call `reference(query)` to search Rizin 0.10's live `?+j` command tree and radare2-to-Rizin migration hints.
@@ -46,6 +46,7 @@ Capabilities:
 - `v_string_xrefs`: `(string_addr, string_addr_hex, string_type, section, string_value, xref_addr, xref_addr_hex, xref_type, func_addr, func_addr_hex, func_name)`
 - `v_import_xrefs`: `(libname, import_name, import_addr, import_addr_hex, xref_addr, xref_addr_hex, xref_type, func_addr, func_addr_hex, func_name)`
 - `v_callgraph`: `(caller_addr, caller_addr_hex, caller_name, callsite_addr, callsite_addr_hex, callee_addr, callee_addr_hex, callee_name)`
+- `v_reachable_functions`: `(addr, addr_hex, name, size, cc, ninstrs, min_depth, root_kind)` — functions reachable from `entries`, `exports`, or standard entry symbols (`entry0`/`main`/`DllMain`) across `v_callgraph` (depth <= 32, cycle-safe)
 
 ## Base Tables
 - `functions(addr, name, size, realsz, nbbs, edges, cc, ninstrs, nargs, nlocals, signature, calltype)`

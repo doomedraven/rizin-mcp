@@ -240,6 +240,41 @@ FROM xrefs x
 JOIN functions caller ON caller.addr = x.from_function_ea
 LEFT JOIN functions callee ON callee.addr = x.to_addr
 WHERE UPPER(x.type) = 'CALL';
+
+CREATE VIEW v_reachable_functions AS
+WITH RECURSIVE roots(addr, root_kind) AS (
+  SELECT e.vaddr, COALESCE(NULLIF(e.type, ''), 'entry') FROM entries e
+  UNION
+  SELECT ex.vaddr, 'export' FROM exports ex
+  UNION
+  SELECT f.addr, 'symbol' FROM functions f
+  WHERE LOWER(f.name) IN ('entry0', 'main', 'sym.main', 'dllmain', 'sym.dllmain', 'winmain', 'wwinmain')
+     OR LOWER(f.name) LIKE 'entry.%'
+),
+walk(addr, depth, root_kind, path) AS (
+  SELECT f.addr, 0, r.root_kind, ',' || f.addr || ','
+  FROM roots r
+  JOIN functions f ON f.addr = r.addr
+  UNION ALL
+  SELECT cg.callee_addr, w.depth + 1, w.root_kind, w.path || cg.callee_addr || ','
+  FROM walk w
+  JOIN v_callgraph cg ON cg.caller_addr = w.addr
+  JOIN functions cf ON cf.addr = cg.callee_addr
+  WHERE w.depth < 32
+    AND instr(w.path, ',' || cg.callee_addr || ',') = 0
+)
+SELECT
+  f.addr,
+  printf('0x%x', f.addr) AS addr_hex,
+  f.name,
+  f.size,
+  f.cc,
+  f.ninstrs,
+  MIN(w.depth) AS min_depth,
+  MIN(w.root_kind) AS root_kind
+FROM walk w
+JOIN functions f ON f.addr = w.addr
+GROUP BY f.addr, f.name, f.size, f.cc, f.ninstrs;
 "#;
 
 /// Per-session SQLite WAL mirror backed by a private `0700` temp directory.
@@ -931,6 +966,17 @@ pub fn extract_referenced_tables(statements: &[String]) -> BTreeSet<String> {
             "v_callgraph",
             &["xrefs", "functions", "imports", "flags"][..],
         ),
+        (
+            "v_reachable_functions",
+            &[
+                "functions",
+                "entries",
+                "exports",
+                "xrefs",
+                "imports",
+                "flags",
+            ][..],
+        ),
     ] {
         if idents.contains(view) {
             for &d in deps {
@@ -1616,5 +1662,70 @@ mod tests {
         assert!(refs.contains("xrefs"));
         assert!(refs.contains("functions"));
         assert!(!refs.contains("imports"));
+
+        let r2 = extract_referenced_tables(&["SELECT * FROM v_reachable_functions".into()]);
+        for tbl in [
+            "functions",
+            "entries",
+            "exports",
+            "xrefs",
+            "imports",
+            "flags",
+        ] {
+            assert!(r2.contains(tbl), "missing dependency {tbl}");
+        }
+    }
+
+    #[test]
+    fn v_reachable_functions_walks_callgraph_and_excludes_dead_code() {
+        let mirror = SqliteMirror::create(0).unwrap();
+        let conn = Connection::open(mirror.path()).unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        // Entry -> helper -> worker (with a cycle back to helper); dead_decoy unreachable.
+        conn.execute(
+            "INSERT INTO entries(vaddr, paddr, baddr, laddr, hvaddr, haddr, type) VALUES (?1, 0, 0, 0, 0, 0, 'program')",
+            params![0x1000_i64],
+        )
+        .unwrap();
+        for (addr, name) in [
+            (0x1000_i64, "entry0"),
+            (0x1100_i64, "helper"),
+            (0x1200_i64, "worker"),
+            (0x9000_i64, "dead_decoy"),
+        ] {
+            conn.execute(
+                "INSERT INTO functions(addr, name, size, realsz, nbbs, edges, cc, ninstrs, nargs, nlocals, signature, calltype) VALUES (?1, ?2, 64, 64, 1, 0, 1, 10, 0, 0, '', '')",
+                params![addr, name],
+            )
+            .unwrap();
+        }
+        for (from_ea, from_addr, to_addr) in [
+            (0x1000_i64, 0x1010_i64, 0x1100_i64),
+            (0x1100_i64, 0x1110_i64, 0x1200_i64),
+            (0x1200_i64, 0x1210_i64, 0x1100_i64),
+        ] {
+            conn.execute(
+                "INSERT INTO xrefs(from_addr, to_addr, type, opcode, from_function_ea) VALUES (?1, ?2, 'CALL', 'call', ?3)",
+                params![from_addr, to_addr, from_ea],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let res = run_readonly_queries(
+            mirror.path(),
+            &["SELECT addr_hex, name, min_depth FROM v_reachable_functions ORDER BY min_depth, addr".into()],
+            50,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res["row_count"], 3);
+        assert_eq!(res["rows"][0][1], "entry0");
+        assert_eq!(res["rows"][0][2], 0);
+        assert_eq!(res["rows"][1][1], "helper");
+        assert_eq!(res["rows"][1][2], 1);
+        assert_eq!(res["rows"][2][1], "worker");
+        assert_eq!(res["rows"][2][2], 2);
     }
 }
