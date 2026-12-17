@@ -2042,7 +2042,15 @@ impl RizinServer {
             None => "Fa".to_string(),
         };
         let before = self.flirt_flag_count().await?;
-        let out = self.manager.cmd(&cmd).await.mcp()?;
+        let out = self.manager.exec(&cmd).await.mcp()?;
+        // Since Rizin 0.10, `Fa` fails when it finds no signature file to
+        // apply; an empty sigdb still gives the result that says how to get one.
+        if out.status.is_failure() && self.sigdb_is_empty().await {
+            let empty =
+                json!({ "matched_functions": 0, "signature_files": [], "hint": SIGDB_HINT });
+            return Ok(self.json_result(empty));
+        }
+        let out = crate::backend::check(&cmd, out).mcp()?.output;
         let applied = self.flirt_flag_count().await?.saturating_sub(before);
         let files: Vec<&str> = out
             .lines()

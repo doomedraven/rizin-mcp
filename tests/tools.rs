@@ -782,11 +782,20 @@ async fn errors_say_what_went_wrong() {
             "{t:?}: {applied}"
         );
 
-        // A sigdb filter may contain `@` and other shell characters.
-        let r = s
-            .ok("flirt_apply_sigdb", json!({ "filter": "x86@64;px" }))
-            .await;
-        assert_eq!(r["matched_functions"], 0, "{t:?}: {r}");
+        // A sigdb filter may contain `@` and other shell characters. No
+        // signature file matches this one, which Rizin 0.10 reports naming
+        // the whole filter, unless the sigdb is empty.
+        match s
+            .call("flirt_apply_sigdb", json!({ "filter": "x86@64;px" }))
+            .await
+        {
+            Ok(r) => {
+                let r = r.structured_content.expect("structured content");
+                assert_eq!(r["matched_functions"], 0, "{t:?}: {r}");
+                assert_eq!(r["signature_files"], json!([]), "{t:?}: {r}");
+            }
+            Err(err) => assert!(err.message.contains("'x86@64;px'"), "{t:?}: {err:?}"),
+        }
 
         // A missing engine is skipped; one that fails is reported, not
         // retried with the next engine under a misleading "install" hint.
@@ -1198,13 +1207,23 @@ async fn optional_components_explain_themselves() {
             json!({ "path": target(), "analysis": "basic" }),
         )
         .await;
-        // Without a sigdb, the listing says how to get one.
+        // Without a sigdb, the listing and the apply tool say how to get one,
+        // though `Fa` fails there since Rizin 0.10.
         let list = s.ok("flirt_list", json!({})).await;
         if list["total"] == 0 {
             assert!(
                 list["hint"].as_str().unwrap().contains("install_sigdb"),
                 "{t:?}: {list}"
             );
+            for args in [json!({}), json!({ "filter": "zlib" })] {
+                let r = s.ok("flirt_apply_sigdb", args).await;
+                assert_eq!(r["matched_functions"], 0, "{t:?}: {r}");
+                assert_eq!(r["signature_files"], json!([]), "{t:?}: {r}");
+                assert!(
+                    r["hint"].as_str().unwrap().contains("install_sigdb"),
+                    "{t:?}: {r}"
+                );
+            }
         }
         let d = s.ok("decompilers", json!({})).await;
         assert_eq!(d["pseudo"], true);
@@ -1252,5 +1271,23 @@ async fn optional_components_explain_themselves() {
             applied["signature_files"][0], "elf/x86/64/fedora-zlib.sig",
             "{t:?}: {applied}"
         );
+        // No file matches this filter: since Rizin 0.10 an error naming it,
+        // before only nothing applied. Either way, no hint.
+        match s
+            .call("flirt_apply_sigdb", json!({ "filter": "x86@64;px" }))
+            .await
+        {
+            Err(err) => assert!(
+                err.message
+                    .contains("No signature file found in the sigdb for 'x86@64;px'"),
+                "{t:?}: {err:?}"
+            ),
+            Ok(r) => {
+                let r = r.structured_content.expect("structured content");
+                assert_eq!(r["matched_functions"], 0, "{t:?}: {r}");
+                assert_eq!(r["signature_files"], json!([]), "{t:?}: {r}");
+                assert!(r.get("hint").is_none(), "{t:?}: {r}");
+            }
+        }
     }
 }

@@ -175,8 +175,12 @@ produces the full listing, which the server then slices.
   shipped with Rizin, while `flirt_apply`/`flirt_dump`/`flirt_create` work with
   individual `.sig`/`.pat` files. The two apply tools return how many functions
   the signatures named; a missing file is an error, even though `Fs` itself
-  reports success for it before Rizin 0.10. (`function_signature_bytes` is
-  unrelated to FLIRT — it just returns a function's masked byte pattern.)
+  reports success for it before Rizin 0.10. Since Rizin 0.10,
+  `flirt_apply_sigdb` also fails, with Rizin's reason, where no function is
+  analyzed or no signature file is found for the binary or the filter; with
+  an empty sigdb it still returns no match and the `hint`.
+  (`function_signature_bytes` is unrelated to FLIRT — it just returns a
+  function's masked byte pattern.)
 - **Silhouette.** `silhouette`/`silhouette_test` drive the
   [rz-silhouette](https://github.com/rizinorg/rz-silhouette) plugin's `sil`
   command, which fetches symbols/hints from a Rizin Silhouette server. It needs
