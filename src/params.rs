@@ -37,6 +37,14 @@ pub struct OpenFileParams {
     /// session (requires `--transport pipe` when another session is open).
     #[serde(default)]
     pub new_session: Option<bool>,
+    /// Reuse an existing live session matching the same file/mode and acquire
+    /// an additional refcounted lease on it.
+    #[serde(default)]
+    pub reuse: Option<bool>,
+    /// Optional caller label recorded with the acquired lease (shown in
+    /// `list_sessions`).
+    #[serde(default)]
+    pub client_id: Option<String>,
 }
 
 /// Paging of a listing.
@@ -75,6 +83,9 @@ pub struct OpenDataParams {
     /// session (requires `--transport pipe` when another session is open).
     #[serde(default)]
     pub new_session: Option<bool>,
+    /// Optional caller label recorded with the acquired lease.
+    #[serde(default)]
+    pub client_id: Option<String>,
 }
 
 /// Parameters for `close_file`.
@@ -84,10 +95,17 @@ pub struct CloseFileParams {
     /// the active session.
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Lease ID returned by `open_file`/`open_data`. When other leases remain,
+    /// releases only this lease and keeps the session warm unless `force=true`.
+    #[serde(default)]
+    pub lease_id: Option<String>,
     /// Save the session to its bound `.rzdb` project before closing (requires
     /// `--allow-write` and a bound project path).
     #[serde(default)]
     pub save: Option<bool>,
+    /// Force-close the session immediately even if other leases remain.
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 /// Parameters for `session_info`.

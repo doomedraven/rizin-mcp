@@ -1783,3 +1783,142 @@ async fn project_reopen_and_binding() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn session_leases_and_reuse() {
+    let base = std::env::temp_dir().join(format!("rizin-mcp-lease-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let bin_a = base.join("bin_a.bin");
+    let bin_b = base.join("bin_b.bin");
+    let proj_a = base.join("bin_a.rzdb");
+    let proj_a2 = base.join("bin_a_v2.rzdb");
+    std::fs::write(&bin_a, b"\x55\x48\x89\xe5\x90\x5d\xc3\x00AAAAAAAA").unwrap();
+    std::fs::write(&bin_b, b"\x55\x48\x89\xe5\x90\x5d\xc3\x00BBBBBBBB").unwrap();
+
+    for t in transports() {
+        let _ = std::fs::remove_file(&proj_a);
+        let _ = std::fs::remove_file(&proj_a2);
+        let s = Session::start(t, |c| {
+            c.allow_write = true;
+            c.max_sessions = 2;
+        })
+        .await;
+
+        let o1 = s
+            .ok(
+                "open_file",
+                json!({
+                    "path": bin_a.to_string_lossy(),
+                    "project": proj_a.to_string_lossy(),
+                    "analysis": "none",
+                    "client_id": "agent-1"
+                }),
+            )
+            .await;
+        let sid_a = o1["session_id"].as_str().unwrap().to_string();
+        let lease_1 = o1["lease_id"].as_str().unwrap().to_string();
+        assert_eq!(o1["lease_count"], 1, "{t:?}: {o1}");
+        assert_eq!(o1["reused"], false, "{t:?}: {o1}");
+
+        // Acquire a second refcounted lease via reuse=true.
+        let o2 = s
+            .ok(
+                "open_file",
+                json!({
+                    "path": bin_a.to_string_lossy(),
+                    "project": proj_a.to_string_lossy(),
+                    "analysis": "none",
+                    "reuse": true,
+                    "client_id": "agent-2"
+                }),
+            )
+            .await;
+        let lease_2 = o2["lease_id"].as_str().unwrap().to_string();
+        assert_eq!(o2["session_id"], sid_a, "{t:?}: {o2}");
+        assert_eq!(o2["reused"], true, "{t:?}: {o2}");
+        assert_eq!(o2["lease_count"], 2, "{t:?}: {o2}");
+        assert_ne!(lease_1, lease_2);
+
+        // Closing without lease_id when 2 leases exist is rejected unless force=true.
+        let err = s
+            .call("close_file", json!({ "session_id": sid_a }))
+            .await
+            .expect_err("multi-lease close without lease_id");
+        assert_eq!(err.code.0, -32602, "{t:?}: {err:?}");
+
+        // Replacing a multi-lease active session via default open_file is rejected.
+        let err = s
+            .call(
+                "open_file",
+                json!({ "path": bin_b.to_string_lossy(), "analysis": "none" }),
+            )
+            .await
+            .expect_err("replacing multi-lease active session");
+        assert_eq!(err.code.0, -32602, "{t:?}: {err:?}");
+        assert!(
+            err.message.contains("active leases"),
+            "{t:?}: {}",
+            err.message
+        );
+
+        // Unknown lease_id is rejected before tearing down the session.
+        let err = s
+            .call(
+                "close_file",
+                json!({ "session_id": sid_a, "lease_id": "l999999" }),
+            )
+            .await
+            .expect_err("unknown lease_id");
+        assert_eq!(err.code.0, -32602, "{t:?}: {err:?}");
+
+        // Releasing lease_1 keeps the session warm with remaining_leases == 1.
+        let c1 = s
+            .ok(
+                "close_file",
+                json!({ "session_id": sid_a, "lease_id": lease_1 }),
+            )
+            .await;
+        assert_eq!(c1["closed"], false, "{t:?}: {c1}");
+        assert_eq!(c1["remaining_leases"], 1, "{t:?}: {c1}");
+
+        // Binding a new project via save_project updates the reuse key.
+        s.ok(
+            "save_project",
+            json!({ "session_id": sid_a, "path": proj_a2.to_string_lossy() }),
+        )
+        .await;
+        let reused_after_save = s
+            .ok(
+                "open_file",
+                json!({
+                    "path": bin_a.to_string_lossy(),
+                    "project": proj_a2.to_string_lossy(),
+                    "reuse": true
+                }),
+            )
+            .await;
+        assert_eq!(
+            reused_after_save["reused"], true,
+            "{t:?}: {reused_after_save}"
+        );
+        assert_eq!(
+            reused_after_save["session_id"], sid_a,
+            "{t:?}: {reused_after_save}"
+        );
+        assert_eq!(
+            reused_after_save["lease_count"], 2,
+            "{t:?}: {reused_after_save}"
+        );
+
+        // force=true tears down even when multiple leases remain.
+        let cf = s
+            .ok("close_file", json!({ "session_id": sid_a, "force": true }))
+            .await;
+        assert_eq!(cf["closed"], true, "{t:?}: {cf}");
+        assert_eq!(cf["remaining_leases"], 0, "{t:?}: {cf}");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -248,6 +248,39 @@ pub fn validate_contained_path(path: &str, allowed_roots: &[PathBuf]) -> Result<
     }
 }
 
+/// Normalize a filesystem path for reuse-key matching so non-existent targets
+/// (e.g. a `.rzdb` path before its first `save_project`) resolve to the same
+/// key once created on disk.
+pub fn resolve_path_for_key(path: &str) -> String {
+    let raw = Path::new(path);
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(raw)
+    } else {
+        return path.to_string();
+    };
+    let mut parts: Vec<Component<'_>> = abs.components().collect();
+    let mut tail: Vec<OsString> = Vec::new();
+    while !parts.is_empty() {
+        let candidate: PathBuf = parts.iter().collect();
+        if std::fs::symlink_metadata(&candidate).is_ok()
+            && let Ok(mut base) = std::fs::canonicalize(&candidate)
+        {
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return base.to_string_lossy().into_owned();
+        }
+        match parts.pop() {
+            Some(Component::Normal(seg)) => tail.push(seg.to_os_string()),
+            Some(Component::CurDir) => {}
+            _ => return path.to_string(),
+        }
+    }
+    path.to_string()
+}
+
 /// Require a Rizin project path to end with the `.rzdb` extension.
 ///
 /// Prevents project save/load operations (`Ps`/`Po`) from targeting arbitrary
@@ -757,6 +790,21 @@ mod tests {
 
         // Empty allowed_roots leaves paths unrestricted.
         assert!(validate_contained_path(&outside.to_string_lossy(), &[]).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_path_for_key_matches_before_and_after_creation() {
+        let base = std::env::temp_dir().join(format!("rizin-mcp-key-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let proj = base.join("pending.rzdb");
+        let before = resolve_path_for_key(&proj.to_string_lossy());
+        std::fs::write(&proj, b"type=rizin rz-db project\n").unwrap();
+        let after = resolve_path_for_key(&proj.to_string_lossy());
+        assert_eq!(before, after);
 
         let _ = std::fs::remove_dir_all(&base);
     }

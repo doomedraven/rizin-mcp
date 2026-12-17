@@ -80,13 +80,14 @@ produces the full listing, which the server then slices.
 **Session**
 - `open_file` — open a binary/file or Rizin URI (`malloc://`, `hex://`, …) and run
   analysis; `-` opens a session with no file; pass `project` to load/bind a
-  `.rzdb` project or `new_session: true` for concurrent sessions (`pipe`
-  backend); returns `session_id`
+  `.rzdb` project, `new_session: true` for concurrent sessions (`pipe` backend),
+  or `reuse: true` to attach a refcounted lease; returns `session_id` and
+  `lease_id`
 - `open_data` — open a file sent as base64 (or hex) data, e.g. a sample attached
   in the chat; it lives in a private temporary file deleted with the session
-- `list_sessions` — list all open sessions, bound projects, and active/alive state
-- `close_file` — close a session (optionally with `save: true` to persist its
-  bound `.rzdb` project)
+- `list_sessions` — list all open sessions, bound projects, and lease counts
+- `close_file` — close a session or release a single `lease_id` (optionally
+  with `save: true` to persist its bound `.rzdb` project, or `force: true`)
 - `session_info`, `analyze` (none/basic/full/experimental), `seek`
 - Every session-scoped tool accepts an optional `session_id` parameter (and
   resource URIs accept `?session_id=<id>`); omitting it targets the active

@@ -15,7 +15,7 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::*;
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
-use rmcp::{prompt, prompt_handler, prompt_router, tool, tool_router};
+use rmcp::{prompt, prompt_handler, prompt_router, tool, tool_handler, tool_router};
 use serde_json::{Value, json};
 
 use crate::config::ServerConfig;
@@ -52,9 +52,10 @@ const SIGDB_HINT: &str = "The sigdb is empty: Rizin installs it only when built 
 const INSTRUCTIONS: &str = "\
 Drive the Rizin reverse-engineering framework. Start by calling `open_file` with \
 a path (analysis defaults to `basic`/`aa`; pass `project` to load/bind a `.rzdb` \
-project or `new_session: true` for concurrent sessions on the `pipe` backend, and \
-use `list_sessions` plus optional `session_id` on any tool or `?session_id=` on \
-resources to target a specific session; use `analyze` for deeper passes). Then \
+project, `new_session: true` for concurrent sessions on the `pipe` backend, or \
+`reuse: true` to attach a refcounted lease; use `list_sessions` and optional \
+`session_id` on any tool or `?session_id=` on resources to target a specific session, \
+and `analyze` for deeper passes). Then \
 explore with `list_functions`, `function_summary` (a function at a glance), \
 `disassemble_function`, `decompile`, `binary_info`, \
 `headers`, `list_strings`, `imports`/`exports`/`symbols`, `xrefs_to`/`xrefs_from`, \
@@ -662,9 +663,9 @@ impl RizinServer {
     /// analysis.
     #[tool(
         description = "Open a binary file (or Rizin URI like malloc://512) and run \
-        initial analysis. Returns session_id and binary info. Pass `project` to \
-        load/bind a `.rzdb` project, or `new_session: true` to open alongside existing \
-        sessions (pipe backend).",
+        initial analysis. Returns session_id, lease_id, and binary info. Pass `project` \
+        to load/bind a `.rzdb` project, `new_session: true` to open alongside existing \
+        sessions (pipe backend), or `reuse: true` to acquire a shared refcounted lease.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -685,6 +686,8 @@ impl RizinServer {
                     write: p.write.unwrap_or(false),
                     project: p.project,
                     new_session: p.new_session.unwrap_or(false),
+                    reuse: p.reuse.unwrap_or(false),
+                    client_id: p.client_id,
                 },
             )
             .await
@@ -740,6 +743,7 @@ impl RizinServer {
                     analysis: Some(p.analysis.unwrap_or_default()),
                     write: p.write.unwrap_or(false),
                     new_session: p.new_session.unwrap_or(false),
+                    client_id: p.client_id,
                     ..Default::default()
                 },
             )
@@ -748,10 +752,10 @@ impl RizinServer {
         Ok(self.json_result(serde_json::to_value(info).unwrap_or(Value::Null)))
     }
 
-    /// List all open sessions.
+    /// List all open sessions and their active leases.
     #[tool(
-        description = "List all open Rizin sessions with their session_id, file path, \
-        mode, analysis level, and whether each session is active and alive.",
+        description = "List all open Rizin sessions with their session_id, file/project path, \
+        lease_count, caller labels, and whether each session is active and alive.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_sessions(&self) -> Result<CallToolResult, ErrorData> {
@@ -766,10 +770,11 @@ impl RizinServer {
         })))
     }
 
-    /// Close a session.
+    /// Release a lease or close a session.
     #[tool(
-        description = "Close an open file/session and tear down its Rizin session. Pass \
-        save=true (requires --allow-write and a bound project) to save the .rzdb project first.",
+        description = "Close an open file/session or release a single refcounted lease_id. \
+        When other leases remain, keeps the session warm unless force=true. Pass save=true \
+        (requires --allow-write and a bound project) to save the .rzdb project first.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -783,7 +788,12 @@ impl RizinServer {
     ) -> Result<CallToolResult, ErrorData> {
         let info = self
             .manager
-            .close_session(p.session_id.as_deref(), p.save.unwrap_or(false))
+            .close_session(
+                p.session_id.as_deref(),
+                p.lease_id.as_deref(),
+                p.save.unwrap_or(false),
+                p.force.unwrap_or(false),
+            )
             .await
             .mcp()?;
         Ok(self.json_result(serde_json::to_value(info).unwrap_or(Value::Null)))
@@ -791,7 +801,8 @@ impl RizinServer {
 
     /// Report session state and binary info.
     #[tool(
-        description = "Report whether a file is open, its session_id, path/mode, and binary info (ij).",
+        description = "Report whether a file is open, its session_id, path/project/mode, \
+        lease count, and binary info (ij).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn session_info(
@@ -1851,6 +1862,8 @@ impl RizinServer {
             )
             .to_error_data());
         }
+        // Snapshot the target session once so lookup, `Ps`, and binding cannot
+        // drift across concurrent `open_file`/`close_file` calls.
         let target_sid = match p
             .session_id
             .as_deref()
@@ -2882,6 +2895,7 @@ impl RizinServer {
 // Server handler: capabilities, resources, prompts wiring
 // ---------------------------------------------------------------------------
 
+#[tool_handler(router = self.tool_router)]
 #[prompt_handler]
 impl ServerHandler for RizinServer {
     fn get_info(&self) -> InitializeResult {

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 RizinOrg <info@rizin.re>
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! Session lifecycle: opening files, tracking active Rizin sessions, and
-//! serialising per-session command access.
+//! Session lifecycle: opening files/projects, tracking active Rizin sessions,
+//! managing refcounted leases, and serialising per-session command access.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -60,8 +60,8 @@ impl AnalysisLevel {
     }
 }
 
-/// Options controlling how [`SessionManager::open_with_options`] opens a
-/// session.
+/// Options controlling how [`SessionManager::open_with_options`] opens or
+/// attaches to a session.
 #[derive(Clone, Debug, Default)]
 pub struct OpenOptions {
     /// Initial analysis depth to run after opening. `None` defaults to
@@ -76,6 +76,11 @@ pub struct OpenOptions {
     /// Open as an additional concurrent session instead of replacing the active
     /// session (requires `--transport pipe` when another session is open).
     pub new_session: bool,
+    /// Reuse an existing live session matching the same file/mode/project and
+    /// acquire an additional refcounted lease on it.
+    pub reuse: bool,
+    /// Optional caller label associated with the acquired lease.
+    pub client_id: Option<String>,
 }
 
 /// A single open Rizin session.
@@ -158,17 +163,28 @@ impl Drop for TempFile {
     }
 }
 
+/// Key used to match an existing live session when `reuse: true`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReuseKey {
+    target: String,
+    write: bool,
+    project: Option<String>,
+}
+
 /// Inspectable metadata mirrored outside the per-session command mutex so
-/// `list_sessions` never blocks on in-flight Rizin commands.
+/// `list_sessions` and reuse matching never block on in-flight Rizin commands.
 struct SessionMeta {
     file: String,
     project: Option<String>,
     write: bool,
     analysis: AnalysisLevel,
+    leases: BTreeMap<String, String>,
+    reuse_key: Option<ReuseKey>,
     alive: bool,
 }
 
-/// One managed session entry in the pool, with its own command mutex.
+/// One managed session entry in the pool, with its own command mutex and
+/// refcounted leases.
 struct ManagedSession {
     id: String,
     meta: std::sync::RwLock<SessionMeta>,
@@ -185,11 +201,13 @@ impl ManagedSession {
     }
 
     fn mark_meta_dead(&self) {
-        self.write_meta().alive = false;
+        let mut meta = self.write_meta();
+        meta.alive = false;
+        meta.leases.clear();
     }
 }
 
-/// The live backend and journal of one session.
+/// The live backend, journal, and refcounted leases of one session.
 #[derive(Default)]
 struct Slot {
     session: Option<Session>,
@@ -199,6 +217,8 @@ struct Slot {
     /// The state-changing commands run through the tools since the file was
     /// opened.
     journal: Vec<String>,
+    /// Active lease IDs mapped to their caller label (`"default"` if omitted).
+    leases: BTreeMap<String, String>,
 }
 
 impl Slot {
@@ -206,6 +226,7 @@ impl Slot {
     fn end(&mut self, reason: String) {
         self.session = None;
         self.ended = Some(reason);
+        self.leases.clear();
     }
 }
 
@@ -258,13 +279,20 @@ pub struct SessionManager {
     open_lock: Mutex<()>,
     pool: RwLock<PoolState>,
     next_id: AtomicU64,
+    next_lease: AtomicU64,
 }
 
-/// Information returned after successfully opening a file.
+/// Information returned after successfully opening or attaching to a session.
 #[derive(Debug, Clone, Serialize)]
 pub struct OpenInfo {
     /// Stable identifier for this session (pass as `session_id` to target it).
     pub session_id: String,
+    /// Refcounted lease token (pass as `lease_id` to `close_file`).
+    pub lease_id: String,
+    /// Total active leases currently held on this session.
+    pub lease_count: usize,
+    /// Whether an existing live session was reused instead of spawning a new one.
+    pub reused: bool,
     /// The opened path or URI.
     pub file: String,
     /// Bound `.rzdb` project file path, if any.
@@ -299,6 +327,8 @@ pub struct SessionState {
     pub write: bool,
     /// The applied analysis level, if a file is open.
     pub analysis: Option<AnalysisLevel>,
+    /// Number of active leases held on this session.
+    pub lease_count: usize,
     /// Why the previous session ended on its own (e.g. a command timed out
     /// and the session was killed), until another file is opened.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,16 +353,23 @@ pub struct SessionSummary {
     pub active: bool,
     /// Whether the underlying Rizin backend is alive.
     pub alive: bool,
+    /// Active refcounted lease count.
+    pub lease_count: usize,
+    /// Distinct caller labels currently holding leases.
+    pub clients: Vec<String>,
 }
 
 /// Result of [`SessionManager::close_session`].
 #[derive(Debug, Clone, Serialize)]
 pub struct CloseInfo {
-    /// Whether an open Rizin session was torn down.
+    /// Whether the underlying Rizin session was torn down (`false` if no
+    /// session was open or other leases remain).
     pub closed: bool,
     /// The targeted session ID, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Active leases still remaining on the session (`0` once closed).
+    pub remaining_leases: usize,
     /// Path saved to when `save: true` was requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_project: Option<String>,
@@ -346,6 +383,7 @@ impl SessionManager {
             open_lock: Mutex::new(()),
             pool: RwLock::new(PoolState::default()),
             next_id: AtomicU64::new(1),
+            next_lease: AtomicU64::new(1),
         }
     }
 
@@ -370,6 +408,11 @@ impl SessionManager {
     fn alloc_session_id(&self) -> String {
         let n = self.next_id.fetch_add(1, Ordering::Relaxed);
         format!("s{n}")
+    }
+
+    fn alloc_lease_id(&self) -> String {
+        let n = self.next_lease.fetch_add(1, Ordering::Relaxed);
+        format!("l{n}")
     }
 
     /// Effective session limit for the configured transport (`1` for `api`,
@@ -405,7 +448,8 @@ impl SessionManager {
         .await
     }
 
-    /// Open a session with multi-session options.
+    /// Open or attach to a session with full multi-session, lease, and `.rzdb`
+    /// project options.
     ///
     /// # Errors
     /// Returns [`RizinError::NotPermitted`] if capability, `--allowed-root`, or
@@ -443,7 +487,7 @@ impl SessionManager {
         .await
     }
 
-    /// Open in-memory sample bytes with multi-session options.
+    /// Open in-memory sample bytes with multi-session and lease options.
     ///
     /// # Errors
     /// [`RizinError::InvalidArgument`] for empty or oversized data, plus the
@@ -643,6 +687,19 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Fetch `ij` binary info while propagating transport death/timeout errors.
+    async fn fetch_open_info(backend: &Backend) -> Result<Value, RizinError> {
+        match backend.cmdj("ij").await {
+            Ok(v) => Ok(v),
+            Err(
+                RizinError::EmptyJson { .. }
+                | RizinError::Json { .. }
+                | RizinError::CommandFailed { .. },
+            ) if backend.is_alive() => Ok(Value::Null),
+            Err(e) => Err(e),
+        }
+    }
+
     fn validate_project_path(&self, project: &str) -> Result<String, RizinError> {
         if project.is_empty() || project.len() > 4096 {
             return Err(RizinError::InvalidArgument {
@@ -656,17 +713,28 @@ impl SessionManager {
         Ok(project.to_string())
     }
 
-    /// Fetch `ij` binary info while propagating transport death/timeout errors.
-    async fn fetch_open_info(backend: &Backend) -> Result<Value, RizinError> {
-        match backend.cmdj("ij").await {
-            Ok(v) => Ok(v),
-            Err(
-                RizinError::EmptyJson { .. }
-                | RizinError::Json { .. }
-                | RizinError::CommandFailed { .. },
-            ) if backend.is_alive() => Ok(Value::Null),
-            Err(e) => Err(e),
+    fn reuse_key(
+        path: &str,
+        write: bool,
+        project: &Option<String>,
+        is_temp: bool,
+    ) -> Option<ReuseKey> {
+        if is_temp {
+            return None;
         }
+        let target = if path == EMPTY_SESSION || uri_scheme(path).is_some() {
+            path.to_string()
+        } else {
+            crate::util::resolve_path_for_key(path)
+        };
+        let proj = project
+            .as_ref()
+            .map(|p| crate::util::resolve_path_for_key(p));
+        Some(ReuseKey {
+            target,
+            write,
+            project: proj,
+        })
     }
 
     /// Prune any idle dead sessions from `pool` (recording `last_ended` if the
@@ -739,12 +807,85 @@ impl SessionManager {
         } else {
             AnalysisLevel::Basic
         });
+        let reuse_key = Self::reuse_key(path, opts.write, &project, data.is_some());
+        let client_label = opts
+            .client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
 
         // Serialize open/close mutations so concurrent opens cannot race and
         // `Transport::Api` never allocates two overlapping cores.
         let _open_guard = self.open_lock.lock().await;
         self.prune_dead_sessions().await;
 
+        // 1. Reuse path: attach a new refcounted lease to an existing matching
+        // live session without re-spawning or re-analyzing.
+        if opts.reuse
+            && let Some(ref key) = reuse_key
+        {
+            let existing = {
+                let pool = self.pool.read().await;
+                pool.order
+                    .iter()
+                    .filter_map(|id| pool.sessions.get(id))
+                    .find(|m| {
+                        let meta = m.read_meta();
+                        meta.alive && meta.reuse_key.as_ref() == Some(key)
+                    })
+                    .cloned()
+            };
+            if let Some(managed) = existing {
+                let mut slot = managed.inner.lock().await;
+                if let Some(sess) = slot.session.as_ref()
+                    && sess.backend.is_alive()
+                {
+                    let info = match Self::fetch_open_info(&sess.backend).await {
+                        Ok(info) => info,
+                        Err(e) => {
+                            if !sess.backend.is_alive() {
+                                let reason = e.to_string();
+                                slot.end(reason.clone());
+                                managed.mark_meta_dead();
+                                let jfile = slot.journal_file.clone();
+                                let journal = slot.journal.clone();
+                                drop(slot);
+                                self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                                    .await;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    let file = sess.file.clone();
+                    let bound_project = sess.project.clone();
+                    let write = sess.write;
+                    let sess_analysis = sess.analysis;
+                    let lease_id = self.alloc_lease_id();
+                    slot.leases.insert(lease_id.clone(), client_label.clone());
+                    let lease_count = slot.leases.len();
+                    managed
+                        .write_meta()
+                        .leases
+                        .insert(lease_id.clone(), client_label);
+                    return Ok(OpenInfo {
+                        session_id: managed.id.clone(),
+                        lease_id,
+                        lease_count,
+                        reused: true,
+                        file,
+                        project: bound_project,
+                        write,
+                        analysis: sess_analysis,
+                        info,
+                        analysis_error: None,
+                    });
+                }
+            }
+        }
+
+        // 2. Replacement vs concurrent session policy.
         let replacing_active = !opts.new_session;
         let (current_active, live_count) = {
             let pool = self.pool.read().await;
@@ -776,6 +917,20 @@ impl SessionManager {
             ));
         }
 
+        // Refuse to silently replace a session shared by multiple active leases.
+        if will_replace && let Some(ref old) = current_active {
+            let active_leases = {
+                let meta = old.read_meta();
+                if meta.alive { meta.leases.len() } else { 0 }
+            };
+            if active_leases > 1 {
+                return Err(RizinError::NotPermitted(format!(
+                    "active session '{}' has {active_leases} active leases; pass new_session=true or release/force-close its leases first",
+                    old.id
+                )));
+            }
+        }
+
         // Tear down the replaced active session BEFORE spawning the new backend
         // (mandatory for Transport::Api so the previous core is freed first).
         if will_replace && let Some(old) = current_active {
@@ -788,10 +943,12 @@ impl SessionManager {
                 let mut slot = old.inner.lock().await;
                 slot.ended = None;
                 slot.session = None;
+                slot.leases.clear();
                 old.mark_meta_dead();
             }
         }
 
+        // 3. Spawn backend, configure sigdb, load optional `.rzdb`, run analysis.
         let backend = self.spawn_backend(path, opts.write).await?;
         if let Some(dir) = &self.config.sigdb_path {
             let cmd = format!("e flirt.sigdb.path={}", crate::util::quote_arg(dir)?);
@@ -848,6 +1005,10 @@ impl SessionManager {
         };
 
         let session_id = self.alloc_session_id();
+        let lease_id = self.alloc_lease_id();
+        let mut leases = BTreeMap::new();
+        leases.insert(lease_id.clone(), client_label);
+
         let session = Session {
             backend,
             file: effective_file.clone(),
@@ -863,6 +1024,8 @@ impl SessionManager {
                 project: project.clone(),
                 write: opts.write,
                 analysis,
+                leases: leases.clone(),
+                reuse_key,
                 alive: true,
             }),
             inner: Mutex::new(Slot {
@@ -870,6 +1033,7 @@ impl SessionManager {
                 ended: None,
                 journal_file: Some(effective_file.clone()),
                 journal: Vec::new(),
+                leases,
             }),
         });
 
@@ -886,6 +1050,9 @@ impl SessionManager {
 
         Ok(OpenInfo {
             session_id,
+            lease_id,
+            lease_count: 1,
+            reused: false,
             file: effective_file,
             project,
             write: opts.write,
@@ -962,24 +1129,29 @@ impl SessionManager {
         }
     }
 
-    /// Close the active session, if any. Returns whether one was open.
+    /// Close the active session unconditionally (legacy single-session helper).
+    /// Returns whether a session was open.
     pub async fn close(&self) -> bool {
-        self.close_session(None, false)
+        self.close_session(None, None, false, true)
             .await
             .is_ok_and(|c| c.closed)
     }
 
-    /// Close `session_id` (or the active/scoped session) and tear down its
-    /// backend. Optionally saves to the session's bound `.rzdb` project first.
+    /// Release a lease on a session and tear down the backend once no leases
+    /// remain (or immediately when `force` is true). Optionally saves to the
+    /// session's bound `.rzdb` project before closing.
     ///
     /// # Errors
     /// Returns [`RizinError::InvalidArgument`] for an unknown `session_id` or
-    /// `save=true` without a bound project, or [`RizinError::NotPermitted`] if
-    /// `save=true` without `--allow-write`.
+    /// `lease_id` (or `save=true` without a bound project), or
+    /// [`RizinError::NotPermitted`] if `save=true` without `--allow-write` or
+    /// closing a multi-lease session without `lease_id` or `force=true`.
     pub async fn close_session(
         &self,
         session_id: Option<&str>,
+        lease_id: Option<&str>,
         save: bool,
+        force: bool,
     ) -> Result<CloseInfo, RizinError> {
         let _open_guard = self.open_lock.lock().await;
         let Some(managed) = self.resolve_entry(session_id).await? else {
@@ -987,20 +1159,37 @@ impl SessionManager {
             return Ok(CloseInfo {
                 closed: false,
                 session_id: None,
+                remaining_leases: 0,
                 saved_project: None,
             });
         };
 
         let mut slot = managed.inner.lock().await;
         if slot.session.is_none() {
-            managed.mark_meta_dead();
             drop(slot);
             self.pool.write().await.remove(&managed.id);
             return Ok(CloseInfo {
                 closed: false,
                 session_id: Some(managed.id.clone()),
+                remaining_leases: 0,
                 saved_project: None,
             });
+        }
+
+        // Validate lease release BEFORE performing any disk write or teardown.
+        if let Some(lid) = lease_id {
+            if !slot.leases.contains_key(lid) {
+                return Err(RizinError::InvalidArgument {
+                    arg: lid.to_string(),
+                    reason: format!("unknown lease_id for session '{}'", managed.id),
+                });
+            }
+        } else if !force && slot.leases.len() > 1 {
+            return Err(RizinError::NotPermitted(format!(
+                "session '{}' has {} active leases; pass lease_id to release your lease or force=true to close it",
+                managed.id,
+                slot.leases.len()
+            )));
         }
 
         let mut saved_project = None;
@@ -1047,6 +1236,27 @@ impl SessionManager {
             saved_project = Some(proj);
         }
 
+        if let Some(lid) = lease_id {
+            slot.leases.remove(lid);
+        } else {
+            slot.leases.clear();
+        }
+        if force {
+            slot.leases.clear();
+        }
+        managed.write_meta().leases = slot.leases.clone();
+
+        if !slot.leases.is_empty() {
+            let remaining = slot.leases.len();
+            return Ok(CloseInfo {
+                closed: false,
+                session_id: Some(managed.id.clone()),
+                remaining_leases: remaining,
+                saved_project,
+            });
+        }
+
+        // Last lease released (or forced): preserve journal and drop backend.
         let jfile = slot.journal_file.clone();
         let journal = slot.journal.clone();
         slot.ended = None;
@@ -1068,11 +1278,12 @@ impl SessionManager {
         Ok(CloseInfo {
             closed: true,
             session_id: Some(managed.id.clone()),
+            remaining_leases: 0,
             saved_project,
         })
     }
 
-    /// List all open sessions with their active/alive flags.
+    /// List all open sessions with their active/alive flags and lease counts.
     ///
     /// Reads mirrored session metadata so in-flight Rizin commands on one
     /// session do not stall `list_sessions`.
@@ -1088,16 +1299,21 @@ impl SessionManager {
         };
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
-            let (file, project, write, analysis, mut alive) = {
+            let (file, project, write, analysis, lease_count, clients, mut alive) = {
                 let meta = entry.read_meta();
                 if !meta.alive {
                     continue;
                 }
+                let mut clients: Vec<String> = meta.leases.values().cloned().collect();
+                clients.sort();
+                clients.dedup();
                 (
                     meta.file.clone(),
                     meta.project.clone(),
                     meta.write,
                     meta.analysis,
+                    meta.leases.len(),
+                    clients,
                     meta.alive,
                 )
             };
@@ -1117,6 +1333,8 @@ impl SessionManager {
                 analysis,
                 active: active.as_deref() == Some(entry.id.as_str()),
                 alive,
+                lease_count,
+                clients,
             });
         }
         out
@@ -1153,7 +1371,11 @@ impl SessionManager {
             return Err(RizinError::SessionClosed);
         };
         sess.project = Some(project.clone());
-        managed.write_meta().project = Some(project);
+        let mut meta = managed.write_meta();
+        meta.project = Some(project.clone());
+        if let Some(ref mut key) = meta.reuse_key {
+            key.project = Some(crate::util::resolve_path_for_key(&project));
+        }
         Ok(())
     }
 
@@ -1191,6 +1413,7 @@ impl SessionManager {
                 project: None,
                 write: false,
                 analysis: None,
+                lease_count: 0,
                 ended: None,
             },
         }
@@ -1211,6 +1434,7 @@ impl SessionManager {
                 project: None,
                 write: false,
                 analysis: None,
+                lease_count: 0,
                 ended,
             });
         };
@@ -1231,6 +1455,7 @@ impl SessionManager {
                 project: None,
                 write: false,
                 analysis: None,
+                lease_count: 0,
                 ended: Some(reason),
             });
         }
@@ -1242,6 +1467,7 @@ impl SessionManager {
                 project: s.project.clone(),
                 write: s.write,
                 analysis: Some(s.analysis),
+                lease_count: slot.leases.len(),
                 ended: None,
             }),
             None => Ok(SessionState {
@@ -1251,6 +1477,7 @@ impl SessionManager {
                 project: None,
                 write: false,
                 analysis: None,
+                lease_count: 0,
                 ended: slot.ended.clone(),
             }),
         }
@@ -1497,7 +1724,7 @@ mod tests {
         assert!(matches!(err, Err(RizinError::InvalidArgument { .. })));
         let err = mgr.state_for(Some("s999")).await;
         assert!(matches!(err, Err(RizinError::InvalidArgument { .. })));
-        let err = mgr.close_session(Some("s999"), false).await;
+        let err = mgr.close_session(Some("s999"), None, false, false).await;
         assert!(matches!(err, Err(RizinError::InvalidArgument { .. })));
         let err = mgr
             .scope_session(Some("s999".into()), async { mgr.journal().await })
@@ -1505,7 +1732,11 @@ mod tests {
         assert!(matches!(err, Err(RizinError::InvalidArgument { .. })));
         // Whitespace/empty session_id normalizes to active session (no file open).
         assert!(mgr.state_for(Some("   ")).await.is_ok());
-        assert!(mgr.close_session(Some(""), false).await.is_ok());
+        assert!(
+            mgr.close_session(Some(""), None, false, false)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
