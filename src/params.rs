@@ -17,15 +17,22 @@ use crate::session::AnalysisLevel;
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct OpenFileParams {
     /// Path to the binary/file to open, or a Rizin URI (e.g. `malloc://512`,
-    /// `hex://9090`). Use `-` for an empty session with no file open.
+    /// `hex://9090`). Use `-` for an empty session (or with `project` to open
+    /// a saved `.rzdb` project directly).
     pub path: String,
-    /// Analysis depth to run immediately after opening. Defaults to `basic`.
+    /// Analysis depth to run immediately after opening. Defaults to `basic`
+    /// (or `none` when loading an existing `project` `.rzdb`).
     #[serde(default)]
     pub analysis: Option<AnalysisLevel>,
     /// Open in write mode. Requires the server to be started with
     /// `--allow-write`.
     #[serde(default)]
     pub write: Option<bool>,
+    /// Optional Rizin project file (`.rzdb`). If it already exists it is loaded
+    /// via `Po`; otherwise the path is remembered for `save_project` and
+    /// `close_file(save=true)`.
+    #[serde(default)]
+    pub project: Option<String>,
     /// Open as an additional concurrent session instead of replacing the active
     /// session (requires `--transport pipe` when another session is open).
     #[serde(default)]
@@ -77,6 +84,10 @@ pub struct CloseFileParams {
     /// the active session.
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Save the session to its bound `.rzdb` project before closing (requires
+    /// `--allow-write` and a bound project path).
+    #[serde(default)]
+    pub save: Option<bool>,
 }
 
 /// Parameters for `session_info`.
@@ -310,10 +321,12 @@ pub struct SetSignatureParams {
 }
 
 /// Parameters for `save_project`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct SaveProjectParams {
     /// Where to write the Rizin project (`.rzdb`), e.g. `/tmp/sample.rzdb`.
-    pub path: String,
+    /// Optional when the session already has a bound `project` path.
+    #[serde(default)]
+    pub path: Option<String>,
     /// Optional session ID returned by `open_file`/`list_sessions`. Defaults to
     /// the active session.
     #[serde(default)]

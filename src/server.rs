@@ -51,10 +51,10 @@ const SIGDB_HINT: &str = "The sigdb is empty: Rizin installs it only when built 
 /// Human-readable usage instructions advertised to clients.
 const INSTRUCTIONS: &str = "\
 Drive the Rizin reverse-engineering framework. Start by calling `open_file` with \
-a path (analysis defaults to `basic`/`aa`; pass `new_session: true` for concurrent \
-sessions on the `pipe` backend, and use `list_sessions` plus optional `session_id` \
-on any tool or `?session_id=` on resources to target a specific session; use \
-`analyze` for deeper passes). Then \
+a path (analysis defaults to `basic`/`aa`; pass `project` to load/bind a `.rzdb` \
+project or `new_session: true` for concurrent sessions on the `pipe` backend, and \
+use `list_sessions` plus optional `session_id` on any tool or `?session_id=` on \
+resources to target a specific session; use `analyze` for deeper passes). Then \
 explore with `list_functions`, `function_summary` (a function at a glance), \
 `disassemble_function`, `decompile`, `binary_info`, \
 `headers`, `list_strings`, `imports`/`exports`/`symbols`, `xrefs_to`/`xrefs_from`, \
@@ -361,21 +361,7 @@ impl RizinServer {
     /// Rizin 0.10. A successful command is recorded for `export_annotations`.
     async fn cmd_strict(&self, cmd: &str) -> Result<String, ErrorData> {
         let out = self.manager.exec(cmd).await.mcp()?;
-        let out = crate::backend::check(cmd, out).mcp()?;
-        let errors: Vec<&str> = out
-            .messages
-            .iter()
-            .map(String::as_str)
-            .filter(|m| m.starts_with("ERROR"))
-            .collect();
-        if !errors.is_empty() {
-            return Err(RizinError::CommandFailed {
-                cmd: cmd.to_string(),
-                status: CmdStatus::Error,
-                detail: errors.join("\n"),
-            }
-            .to_error_data());
-        }
+        let out = crate::backend::check_strict(cmd, out).mcp()?;
         self.manager.record(cmd.to_string()).await;
         Ok(out.output)
     }
@@ -672,11 +658,13 @@ impl RizinServer {
 impl RizinServer {
     // --- Session lifecycle ------------------------------------------------
 
-    /// Open a binary/file (or Rizin URI) and run initial analysis.
+    /// Open a binary/file (or Rizin URI / `.rzdb` project) and run initial
+    /// analysis.
     #[tool(
         description = "Open a binary file (or Rizin URI like malloc://512) and run \
-        initial analysis. Returns session_id and binary info. Pass `new_session: true` \
-        to open alongside existing sessions (pipe backend); otherwise replaces the active session.",
+        initial analysis. Returns session_id and binary info. Pass `project` to \
+        load/bind a `.rzdb` project, or `new_session: true` to open alongside existing \
+        sessions (pipe backend).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -693,8 +681,9 @@ impl RizinServer {
             .open_with_options(
                 &p.path,
                 OpenOptions {
-                    analysis: p.analysis.unwrap_or_default(),
+                    analysis: p.analysis,
                     write: p.write.unwrap_or(false),
+                    project: p.project,
                     new_session: p.new_session.unwrap_or(false),
                 },
             )
@@ -748,9 +737,10 @@ impl RizinServer {
                 &bytes,
                 name,
                 OpenOptions {
-                    analysis: p.analysis.unwrap_or_default(),
+                    analysis: Some(p.analysis.unwrap_or_default()),
                     write: p.write.unwrap_or(false),
                     new_session: p.new_session.unwrap_or(false),
+                    ..Default::default()
                 },
             )
             .await
@@ -778,7 +768,8 @@ impl RizinServer {
 
     /// Close a session.
     #[tool(
-        description = "Close an open file/session and tear down its Rizin session.",
+        description = "Close an open file/session and tear down its Rizin session. Pass \
+        save=true (requires --allow-write and a bound project) to save the .rzdb project first.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -792,7 +783,7 @@ impl RizinServer {
     ) -> Result<CallToolResult, ErrorData> {
         let info = self
             .manager
-            .close_session(p.session_id.as_deref())
+            .close_session(p.session_id.as_deref(), p.save.unwrap_or(false))
             .await
             .mcp()?;
         Ok(self.json_result(serde_json::to_value(info).unwrap_or(Value::Null)))
@@ -1872,19 +1863,37 @@ impl RizinServer {
         let Some(sid) = target_sid else {
             return Err(RizinError::NoFileOpen.to_error_data());
         };
-        let path = self.check_file_arg(&p.path)?;
-        validate_project_extension(&p.path).mcp()?;
-        let out = self
-            .manager
-            .exec_in(Some(&sid), &format!("Ps {path}"))
+        let target_path = match p.path {
+            Some(path) if !path.trim().is_empty() => path,
+            _ => self
+                .manager
+                .project_path_for(Some(&sid))
+                .await
+                .mcp()?
+                .ok_or_else(|| {
+                    RizinError::InvalidArgument {
+                        arg: "path".into(),
+                        reason: "no path provided and no project is bound to this session".into(),
+                    }
+                    .to_error_data()
+                })?,
+        };
+        let path = self.check_file_arg(&target_path)?;
+        validate_project_extension(&target_path).mcp()?;
+        let cmd = format!("Ps {path}");
+        let out = self.manager.exec_in(Some(&sid), &cmd).await.mcp()?;
+        crate::backend::check_strict(&cmd, out).mcp()?;
+        let bytes = std::fs::metadata(&target_path)
+            .map(|m| m.len())
+            .map_err(|e| {
+                RizinError::Io(format!("the project was not written to {target_path}: {e}"))
+                    .to_error_data()
+            })?;
+        self.manager
+            .set_project_path(Some(&sid), target_path.clone())
             .await
             .mcp()?;
-        crate::backend::check(&format!("Ps {path}"), out).mcp()?;
-        let bytes = std::fs::metadata(&p.path).map(|m| m.len()).map_err(|e| {
-            RizinError::Io(format!("the project was not written to {}: {e}", p.path))
-                .to_error_data()
-        })?;
-        Ok(self.json_result(json!({ "path": p.path, "bytes": bytes })))
+        Ok(self.json_result(json!({ "path": target_path, "bytes": bytes })))
     }
 
     // --- Writing (guarded) ------------------------------------------------

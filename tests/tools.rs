@@ -1690,3 +1690,96 @@ async fn multi_session_pool_and_routing() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn project_reopen_and_binding() {
+    let base = std::env::temp_dir().join(format!("rizin-mcp-proj-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let bin_a = base.join("bin_a.bin");
+    let proj_a = base.join("bin a.rzdb");
+    std::fs::write(&bin_a, b"\x55\x48\x89\xe5\x90\x5d\xc3\x00AAAAAAAA").unwrap();
+
+    for t in transports() {
+        let _ = std::fs::remove_file(&proj_a);
+        let s = Session::start(t, |c| {
+            c.allow_write = true;
+        })
+        .await;
+
+        // close_file(save=true) without a bound project is rejected.
+        s.ok(
+            "open_file",
+            json!({ "path": bin_a.to_string_lossy(), "analysis": "none" }),
+        )
+        .await;
+        let err = s
+            .call("close_file", json!({ "save": true }))
+            .await
+            .expect_err("close save=true without bound project");
+        assert_eq!(err.code.0, -32602, "{t:?}: {err:?}");
+
+        // Open with a bound project path, annotate, save omitting `path`, and close with save=true.
+        let o1 = s
+            .ok(
+                "open_file",
+                json!({
+                    "path": bin_a.to_string_lossy(),
+                    "project": proj_a.to_string_lossy(),
+                    "analysis": "none"
+                }),
+            )
+            .await;
+        let sid_a = o1["session_id"].as_str().unwrap().to_string();
+
+        s.ok(
+            "set_flag",
+            json!({ "name": "mcp.proj_marker", "address": "0x0", "session_id": sid_a }),
+        )
+        .await;
+        let saved = s.ok("save_project", json!({ "session_id": sid_a })).await;
+        assert!(saved["bytes"].as_u64().unwrap() > 0, "{t:?}: {saved}");
+        assert!(proj_a.exists(), "{t:?}");
+
+        let c = s
+            .ok("close_file", json!({ "session_id": sid_a, "save": true }))
+            .await;
+        assert_eq!(c["closed"], true, "{t:?}: {c}");
+        assert_eq!(c["saved_project"], proj_a.to_string_lossy().as_ref());
+
+        // Reopen via `path: "-"` + `project` and confirm the saved flag persisted
+        // and the session reports the project's underlying file.
+        let reopened = s
+            .ok(
+                "open_file",
+                json!({
+                    "path": "-",
+                    "project": proj_a.to_string_lossy()
+                }),
+            )
+            .await;
+        assert!(
+            reopened["file"].as_str().unwrap().ends_with("bin_a.bin"),
+            "{t:?}: {reopened}"
+        );
+        let seek = s.ok("seek", json!({ "address": "mcp.proj_marker" })).await;
+        assert_eq!(seek["offset"], "0x0", "{t:?}: {seek}");
+
+        // Non-`.rzdb` `project` path is rejected by `open_file`.
+        let err = s
+            .call(
+                "open_file",
+                json!({
+                    "path": bin_a.to_string_lossy(),
+                    "project": base.join("not_a_project.txt").to_string_lossy()
+                }),
+            )
+            .await
+            .expect_err("non-.rzdb open_file project");
+        assert_eq!(err.code.0, -32602, "{t:?}: {err:?}");
+        assert!(err.message.contains(".rzdb"), "{t:?}: {}", err.message);
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

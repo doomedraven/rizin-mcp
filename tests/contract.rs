@@ -16,7 +16,7 @@ use serde_json::Value;
 /// Every Rizin command the tools, resources and backends run, by name.
 const COMMANDS: &[&str] = &[
     // session, status and settings
-    "aa", "aaa", "aaaa", "e", "s", // binary information
+    "aa", "aaa", "aaaa", "e", "s", "olj", // binary information
     "ij", "iej", "iSj", "iSSj", "irj", "iij", "iEj", "isj", "ilj", "icj", "izj", "izzj", "iHj",
     "ihj", "iCj", "iVj", "iRj", // flags
     "flj", "fslj", "fss+", "fss-", "f+", "f-", "fd", // functions and references
@@ -24,7 +24,7 @@ const COMMANDS: &[&str] = &[
     // printing
     "pdj", "pdfj", "pdr", "pxj", "p8", "pa", "aoj", "ph", "phlj", "plf", "Lcj", "aij",
     // comments, projects, writing
-    "CC", "CC-", "CC.", "Ps", "wx", // searching and diffing
+    "CC", "CC-", "CC.", "Po", "Ps", "wx", // searching and diffing
     "/xj", "/v1j", "/v2j", "/v4j", "/v8j", "/Rj", "/mj", "/cmj", "cxj", "cfj",
     // FLIRT and RzIL
     "Fl", "Fa", "Fs", "Fd", "Fc", "aezi", "aezsej", // debugger
