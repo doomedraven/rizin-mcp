@@ -5,12 +5,12 @@ in pure Rust, that exposes the [Rizin](https://rizin.re) reverse-engineering
 framework to MCP-capable clients (Claude Desktop, IDE assistants, etc.).
 
 It runs Rizin **in-process** through its C library by default — or, optionally,
-by driving a `rizin` subprocess over the pipe interface — and surfaces 85
+by driving a `rizin` subprocess over the pipe interface — and surfaces 86
 focused tools (binary info & headers, disassembly, decompilation via rz-ghidra
 or jsdec, cross-references, strings, hashing, search, byte diffing, function
 signatures & FLIRT, RzIL emulation, function summaries, and, when enabled,
 annotation, patching, and debugging), 9 resources, and 3 guided prompts. By
-default 62 tools are offered; see *Security*.
+default 63 tools are offered; see *Security*.
 
 Built on the official [Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk)
 (`rmcp` 3), which speaks the MCP revisions from 2024-11-05 to 2026-07-28: clients
@@ -79,10 +79,15 @@ produces the full listing, which the server then slices.
 
 **Session**
 - `open_file` — open a binary/file or Rizin URI (`malloc://`, `hex://`, …) and run
-  analysis; `-` opens a session with no file
+  analysis; `-` opens a session with no file; pass `new_session: true` for
+  concurrent sessions (`pipe` backend); returns `session_id`
 - `open_data` — open a file sent as base64 (or hex) data, e.g. a sample attached
   in the chat; it lives in a private temporary file deleted with the session
+- `list_sessions` — list all open sessions and their active/alive state
 - `close_file`, `session_info`, `analyze` (none/basic/full/experimental), `seek`
+- Every session-scoped tool accepts an optional `session_id` parameter (and
+  resource URIs accept `?session_id=<id>`); omitting it targets the active
+  session.
 - `command`, `command_json` — raw Rizin passthrough (see *Security* below)
 
 **Binary information**
@@ -359,6 +364,7 @@ rizin-mcp [FILE] [OPTIONS]
   --default-limit <N>         Items per listing page without a `limit` (default: 100)
   --sigdb <DIR>               Extra FLIRT signature database (e.g. a clone of rizinorg/sigdb)
   --allowed-root <DIR>        Restrict filesystem paths to inside DIR (repeatable)
+  --max-sessions <N>          Maximum concurrent live sessions (pipe backend, default: 8)
 ```
 
 Logging goes to **stderr** (stdout is the protocol channel). Control verbosity

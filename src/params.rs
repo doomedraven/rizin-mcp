@@ -26,6 +26,10 @@ pub struct OpenFileParams {
     /// `--allow-write`.
     #[serde(default)]
     pub write: Option<bool>,
+    /// Open as an additional concurrent session instead of replacing the active
+    /// session (requires `--transport pipe` when another session is open).
+    #[serde(default)]
+    pub new_session: Option<bool>,
 }
 
 /// Paging of a listing.
@@ -60,6 +64,28 @@ pub struct OpenDataParams {
     /// server to be started with `--allow-write`.
     #[serde(default)]
     pub write: Option<bool>,
+    /// Open as an additional concurrent session instead of replacing the active
+    /// session (requires `--transport pipe` when another session is open).
+    #[serde(default)]
+    pub new_session: Option<bool>,
+}
+
+/// Parameters for `close_file`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct CloseFileParams {
+    /// Target session ID returned by `open_file`/`list_sessions`. Defaults to
+    /// the active session.
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+/// Parameters for `session_info`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct SessionInfoParams {
+    /// Optional session ID returned by `open_file`/`list_sessions`. Defaults to
+    /// the active session.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// Parameters for tools that operate at an optional location.
@@ -288,6 +314,10 @@ pub struct SetSignatureParams {
 pub struct SaveProjectParams {
     /// Where to write the Rizin project (`.rzdb`), e.g. `/tmp/sample.rzdb`.
     pub path: String,
+    /// Optional session ID returned by `open_file`/`list_sessions`. Defaults to
+    /// the active session.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// Parameters for `write_hex` (write mode only).

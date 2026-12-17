@@ -136,9 +136,25 @@ fn commands_in_server_source() -> Vec<String> {
     let src = include_str!("../src/server.rs");
     let src = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
     let mut found = Vec::new();
-    for call in [".cmd(", ".cmdj(", ".exec(", "cmd_strict(", "cmdj_optional("] {
+    for call in [
+        ".cmd(",
+        ".cmd_in(",
+        ".cmdj(",
+        ".cmdj_in(",
+        ".exec(",
+        ".exec_in(",
+        "cmd_strict(",
+        "cmdj_optional(",
+    ] {
         for (pos, _) in src.match_indices(call) {
-            let rest = src[pos + call.len()..].trim_start();
+            let mut rest = src[pos + call.len()..].trim_start();
+            // `*_in(session_id, cmd)` takes the session argument first.
+            if call.ends_with("_in(") {
+                let Some((_, after_comma)) = rest.split_once(',') else {
+                    continue;
+                };
+                rest = after_comma.trim_start();
+            }
             let rest = rest.strip_prefix("&format!(").unwrap_or(rest).trim_start();
             let Some(lit) = rest.strip_prefix('"') else {
                 continue;

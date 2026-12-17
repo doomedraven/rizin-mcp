@@ -75,6 +75,11 @@ struct Cli {
     /// `save_project`) to inside this directory. May be repeated.
     #[arg(long = "allowed-root", value_name = "DIR")]
     allowed_roots: Vec<PathBuf>,
+
+    /// Maximum number of concurrent live Rizin sessions (pipe backend; the
+    /// in-process api backend always allows at most one live core).
+    #[arg(long, default_value_t = 8)]
+    max_sessions: usize,
 }
 
 /// Clap-facing mirror of [`AnalysisLevel`].
@@ -154,6 +159,7 @@ async fn main() -> anyhow::Result<()> {
         default_limit: cli.default_limit.max(1),
         sigdb_path: cli.sigdb.clone(),
         allowed_roots,
+        max_sessions: cli.max_sessions.max(1),
         ..Default::default()
     };
 

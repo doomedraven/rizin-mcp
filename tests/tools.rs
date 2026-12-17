@@ -1528,3 +1528,165 @@ async fn allowed_root_containment_and_concurrent_open() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn multi_session_pool_and_routing() {
+    let base = std::env::temp_dir().join(format!("rizin-mcp-pool-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let bin_a = base.join("bin_a.bin");
+    let bin_b = base.join("bin_b.bin");
+    std::fs::write(&bin_a, b"\x55\x48\x89\xe5\x90\x5d\xc3\x00AAAAAAAA").unwrap();
+    std::fs::write(&bin_b, b"\x55\x48\x89\xe5\x90\x5d\xc3\x00BBBBBBBB").unwrap();
+
+    for t in transports() {
+        let s = Session::start(t, |c| {
+            c.allow_write = true;
+            c.max_sessions = 2;
+        })
+        .await;
+
+        let o1 = s
+            .ok(
+                "open_file",
+                json!({
+                    "path": bin_a.to_string_lossy(),
+                    "analysis": "none"
+                }),
+            )
+            .await;
+        let sid_a = o1["session_id"].as_str().unwrap().to_string();
+
+        s.ok(
+            "set_flag",
+            json!({ "name": "mcp.multi_marker", "address": "0x0", "session_id": sid_a }),
+        )
+        .await;
+
+        // Guarded tools, export_annotations, and analyze(none) reject unknown session_id.
+        for (tool, args) in [
+            (
+                "set_flag",
+                json!({ "name": "mcp.bad", "address": "0x0", "session_id": "s999" }),
+            ),
+            ("export_annotations", json!({ "session_id": "s999" })),
+            ("analyze", json!({ "level": "none", "session_id": "s999" })),
+        ] {
+            let err = s.call(tool, args).await.expect_err(tool);
+            assert!(
+                err.message.contains("unknown session_id"),
+                "{t:?} {tool}: {}",
+                err.message
+            );
+        }
+
+        // Opening a second concurrent session works on Pipe and is rejected on Api.
+        let second = s
+            .call(
+                "open_file",
+                json!({
+                    "path": bin_b.to_string_lossy(),
+                    "analysis": "none",
+                    "new_session": true
+                }),
+            )
+            .await;
+
+        match t {
+            Transport::Api => {
+                let err = second.expect_err("api backend must reject 2nd concurrent core");
+                assert_eq!(err.code.0, -32602, "{err:?}");
+                assert!(err.message.contains("--transport pipe"), "{}", err.message);
+            }
+            Transport::Pipe => {
+                let o_b = second
+                    .expect("pipe opens 2nd session")
+                    .structured_content
+                    .unwrap();
+                let sid_b = o_b["session_id"].as_str().unwrap().to_string();
+                assert_ne!(sid_b, sid_a);
+
+                let listed = s.ok("list_sessions", json!({})).await;
+                assert_eq!(listed["total"], 2, "{listed}");
+                assert_eq!(listed["max_sessions"], 2, "{listed}");
+
+                // Targeting each session_id returns that session's distinct bytes + resources.
+                let (bytes_a, bytes_b) = tokio::join!(
+                    s.ok(
+                        "read_bytes",
+                        json!({ "at": "0x8", "count": 4, "session_id": sid_a })
+                    ),
+                    s.ok(
+                        "read_bytes",
+                        json!({ "at": "0x8", "count": 4, "session_id": sid_b })
+                    ),
+                );
+                assert_eq!(bytes_a["data"], "41414141");
+                assert_eq!(bytes_b["data"], "42424242");
+
+                // Zero-argument tool accepts session_id cleanly.
+                let bi_b = s.ok("binary_info", json!({ "session_id": sid_b })).await;
+                assert!(
+                    bi_b["core"]["file"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("bin_b.bin"),
+                    "{bi_b}"
+                );
+
+                // Resource URI `?session_id=...` targets the chosen session.
+                let rr = s
+                    .client
+                    .read_resource(ReadResourceRequestParams::new(format!(
+                        "rizin://info?session_id={sid_b}"
+                    )))
+                    .await
+                    .expect("resource with session_id");
+                let text = match &rr.contents[0] {
+                    rmcp::model::ResourceContents::TextResourceContents { text, .. } => text,
+                    other => panic!("expected text resource, got {other:?}"),
+                };
+                assert!(text.contains("bin_b.bin"), "{text}");
+
+                // Per-session export_annotations stays isolated across concurrent sessions.
+                let ann_a = s
+                    .ok("export_annotations", json!({ "session_id": sid_a }))
+                    .await;
+                let ann_b = s
+                    .ok("export_annotations", json!({ "session_id": sid_b }))
+                    .await;
+                assert!(
+                    ann_a["script"]
+                        .as_str()
+                        .unwrap()
+                        .contains("mcp.multi_marker"),
+                    "{ann_a}"
+                );
+                assert_eq!(ann_b["commands"], 0, "{ann_b}");
+
+                // max_sessions == 2 blocks a 3rd concurrent session.
+                let err = s
+                    .call(
+                        "open_file",
+                        json!({ "path": "malloc://16", "analysis": "none", "new_session": true }),
+                    )
+                    .await
+                    .expect_err("max_sessions limit");
+                assert!(
+                    err.message.contains("maximum concurrent sessions"),
+                    "{}",
+                    err.message
+                );
+
+                let cb = s.ok("close_file", json!({ "session_id": sid_b })).await;
+                assert_eq!(cb["closed"], true, "{cb}");
+            }
+        }
+
+        let ca = s.ok("close_file", json!({ "session_id": sid_a })).await;
+        assert_eq!(ca["closed"], true, "{t:?}: {ca}");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
