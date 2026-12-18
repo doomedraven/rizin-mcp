@@ -22,7 +22,7 @@ use crate::config::{OutputFormat, ServerConfig, ToolProfile, Transport};
 use crate::error::{IntoMcp, RizinError};
 use crate::output::{Page, paginate, truncate_text};
 use crate::params::*;
-use crate::session::{AnalysisLevel, OpenOptions, SessionManager};
+use crate::session::{AnalysisLevel, CachedDecompile, OpenOptions, SessionManager};
 use crate::status::CmdStatus;
 use crate::util::{
     CRYPTO_CONSTANT_PATTERNS, at_suffix, check_decompile_cfg_guard, clamp_count,
@@ -2675,10 +2675,72 @@ impl RizinServer {
             include_callees,
             force_decompile,
         } = req;
+        let want_slice = start_line.is_some() || end_line.is_some();
+        let cache_key = {
+            let target = if suffix.is_empty() {
+                self.manager
+                    .cmd("s")
+                    .await
+                    .ok()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+            } else {
+                Some(suffix.trim().to_ascii_lowercase())
+            };
+            target.map(|t| (t, which.to_string(), include_prefix))
+        };
+
+        // Fast path: serve paginated reads from the session's mutation_rev-scoped
+        // LRU cache without re-running `pdgj`/`pdgo`/`pdg`.
+        if let Some(ref key) = cache_key
+            && let Some(cached) = self.manager.get_cached_decompile(key).await
+        {
+            if include_prefix || want_slice {
+                let (rendered, total, rs, re) =
+                    format_decompile_lines(&cached.full_text, start_line, end_line, false);
+                let mut meta = json!({
+                    "decompiler": cached.engine,
+                    "skipped": cached.skipped,
+                    "total_lines": total,
+                    "start_line": rs,
+                    "end_line": re,
+                    "include_line_prefix": include_prefix,
+                    "cached": true,
+                });
+                if re < total {
+                    meta["truncated"] = json!(true);
+                }
+                if !cached.warnings.is_empty() {
+                    meta["warnings"] = json!(cached.warnings);
+                }
+                if include_callees {
+                    let callees = self.collect_callees(suffix).await;
+                    if !callees.is_empty() {
+                        meta["callees"] = json!(callees);
+                    }
+                }
+                return Ok((rendered, meta));
+            }
+            let mut meta = json!({
+                "decompiler": cached.engine,
+                "skipped": cached.skipped,
+                "cached": true,
+            });
+            if !cached.warnings.is_empty() {
+                meta["warnings"] = json!(cached.warnings);
+            }
+            if include_callees {
+                let callees = self.collect_callees(suffix).await;
+                if !callees.is_empty() {
+                    meta["callees"] = json!(callees);
+                }
+            }
+            return Ok((cached.full_text, meta));
+        }
+
         let auto_analyzed = self.ensure_function_defined(suffix).await;
         self.enforce_decompile_guard(suffix, which, force_decompile)
             .await?;
-        let want_slice = start_line.is_some() || end_line.is_some();
 
         // When `[L:n][0xaddr]| ` prefixes are requested and rz-ghidra is an
         // eligible engine, prefer annotated `pdgj` (byte-offset -> line mapping)
@@ -2697,8 +2759,23 @@ impl RizinServer {
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 let (_, warnings) = strip_rz_ghidra_warnings(code);
+                let (full_rendered, _, _, _) =
+                    format_decompile_annotated(code, anns, None, None, true);
+                if let Some(key) = cache_key {
+                    self.manager
+                        .put_cached_decompile(
+                            key,
+                            CachedDecompile {
+                                engine: "ghidra".to_string(),
+                                full_text: full_rendered.clone(),
+                                skipped: json!({}),
+                                warnings: warnings.clone(),
+                            },
+                        )
+                        .await;
+                }
                 let (rendered, total, rs, re) =
-                    format_decompile_annotated(code, anns, start_line, end_line, true);
+                    format_decompile_lines(&full_rendered, start_line, end_line, false);
                 let mut meta = json!({
                     "decompiler": "ghidra",
                     "skipped": {},
@@ -2730,8 +2807,23 @@ impl RizinServer {
                 && !checked.output.trim().is_empty()
             {
                 let (clean_pdgo, warnings) = strip_rz_ghidra_warnings(&checked.output);
+                let (full_rendered, _, _, _) =
+                    format_decompile_lines(&clean_pdgo, None, None, true);
+                if let Some(key) = cache_key {
+                    self.manager
+                        .put_cached_decompile(
+                            key,
+                            CachedDecompile {
+                                engine: "ghidra".to_string(),
+                                full_text: full_rendered.clone(),
+                                skipped: json!({}),
+                                warnings: warnings.clone(),
+                            },
+                        )
+                        .await;
+                }
                 let (rendered, total, rs, re) =
-                    format_decompile_lines(&clean_pdgo, start_line, end_line, true);
+                    format_decompile_lines(&full_rendered, start_line, end_line, false);
                 let mut meta = json!({
                     "decompiler": "ghidra",
                     "skipped": {},
@@ -2761,9 +2853,27 @@ impl RizinServer {
 
         let (engine, raw_text, skipped) = self.decompile_text(suffix, which).await?;
         let (text, warnings) = strip_rz_ghidra_warnings(&raw_text);
+        let full_cached = if include_prefix {
+            format_decompile_lines(&text, None, None, true).0
+        } else {
+            text.clone()
+        };
+        if let Some(key) = cache_key {
+            self.manager
+                .put_cached_decompile(
+                    key,
+                    CachedDecompile {
+                        engine: engine.to_string(),
+                        full_text: full_cached.clone(),
+                        skipped: Value::Object(skipped.clone()),
+                        warnings: warnings.clone(),
+                    },
+                )
+                .await;
+        }
         if include_prefix || want_slice {
             let (rendered, total, rs, re) =
-                format_decompile_lines(&text, start_line, end_line, include_prefix);
+                format_decompile_lines(&full_cached, start_line, end_line, false);
             let mut meta = json!({
                 "decompiler": engine,
                 "skipped": skipped,

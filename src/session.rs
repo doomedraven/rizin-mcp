@@ -224,6 +224,27 @@ struct ManagedSession {
     repls: Mutex<BTreeMap<String, Arc<Mutex<crate::python::PythonRepl>>>>,
 }
 
+/// Maximum number of full decompilation outputs cached per session for
+/// zero-recomputation `start_line`/`end_line` pagination.
+const MAX_DECOMPILE_CACHE_ENTRIES: usize = 64;
+
+/// Cache key for per-session decompilation pagination:
+/// `(normalized_target, requested_decompiler, include_prefix)`.
+pub type DecompileCacheKey = (String, String, bool);
+
+/// Cached full decompilation result bound to a session's `mutation_rev`.
+#[derive(Clone, Debug)]
+pub struct CachedDecompile {
+    /// Engine that produced `full_text` (e.g. `"ghidra"`, `"jsdec"`, `"pseudo"`).
+    pub engine: String,
+    /// Full decompiled output (pre-prefixed when `include_prefix` is true).
+    pub full_text: String,
+    /// Skipped engines map returned alongside `decompiler`.
+    pub skipped: Value,
+    /// Non-fatal rz-ghidra warnings stripped from the output.
+    pub warnings: Vec<String>,
+}
+
 /// The live backend, journal, and refcounted leases of one session.
 #[derive(Default)]
 struct Slot {
@@ -241,8 +262,14 @@ struct Slot {
     /// Cached flattened `?+j` command reference entries for this session.
     command_tree: Option<Arc<Vec<Value>>>,
     /// Monotonic revision bumped whenever analysis, annotations, or bytes
-    /// change, used to invalidate the per-session SQLite mirror automatically.
+    /// change, used to invalidate the per-session SQLite mirror and decompile
+    /// pagination cache automatically.
     mutation_rev: u64,
+    /// `mutation_rev` at which `decompile_cache` was populated.
+    decompile_cache_rev: u64,
+    /// Bounded LRU cache (oldest at front, most recently used at back) of full
+    /// decompilations for fast `start_line`/`end_line` pagination.
+    decompile_cache: Vec<(DecompileCacheKey, CachedDecompile)>,
     /// Lazily populated read-only SQLite WAL mirror for `sql_query`.
     #[cfg(feature = "sqlite")]
     sqlite: Option<crate::sqlite::SqliteMirror>,
@@ -255,6 +282,7 @@ impl Slot {
         self.ended = Some(reason);
         self.leases.clear();
         self.command_tree = None;
+        self.decompile_cache.clear();
         #[cfg(feature = "sqlite")]
         {
             self.sqlite = None;
@@ -1089,6 +1117,8 @@ impl SessionManager {
                 leases,
                 command_tree: None,
                 mutation_rev: 0,
+                decompile_cache_rev: 0,
+                decompile_cache: Vec::new(),
                 #[cfg(feature = "sqlite")]
                 sqlite: None,
             }),
@@ -1503,6 +1533,7 @@ impl SessionManager {
                 let mut slot = managed.inner.lock().await;
                 slot.journal.push(cmd.clone());
                 slot.mutation_rev = slot.mutation_rev.wrapping_add(1);
+                slot.decompile_cache.clear();
                 slot.journal_path.clone()
             };
             if let Some(path) = disk_path {
@@ -1612,11 +1643,48 @@ impl SessionManager {
     }
 
     /// Increment the session's mutation revision so the next `sql_query`
-    /// rebuilds its SQLite mirror from fresh Rizin state.
+    /// rebuilds its SQLite mirror and cached decompilations are invalidated.
     pub async fn bump_mutation_rev(&self) {
         if let Ok(Some(managed)) = self.resolve_entry(None).await {
             let mut slot = managed.inner.lock().await;
             slot.mutation_rev = slot.mutation_rev.wrapping_add(1);
+            slot.decompile_cache.clear();
+        }
+    }
+
+    /// Look up a cached full decompilation in the active (or scoped) session
+    /// when its `mutation_rev` matches.
+    pub async fn get_cached_decompile(&self, key: &DecompileCacheKey) -> Option<CachedDecompile> {
+        let managed = self.resolve_entry(None).await.ok()??;
+        let mut slot = managed.inner.lock().await;
+        if slot.decompile_cache_rev != slot.mutation_rev {
+            slot.decompile_cache.clear();
+            slot.decompile_cache_rev = slot.mutation_rev;
+            return None;
+        }
+        let pos = slot.decompile_cache.iter().position(|(k, _)| k == key)?;
+        let entry = slot.decompile_cache.remove(pos);
+        let cloned = entry.1.clone();
+        slot.decompile_cache.push(entry);
+        Some(cloned)
+    }
+
+    /// Store a full decompilation in the active (or scoped) session's bounded
+    /// LRU cache, bound to its current `mutation_rev`.
+    pub async fn put_cached_decompile(&self, key: DecompileCacheKey, value: CachedDecompile) {
+        if let Ok(Some(managed)) = self.resolve_entry(None).await {
+            let mut slot = managed.inner.lock().await;
+            if slot.decompile_cache_rev != slot.mutation_rev {
+                slot.decompile_cache.clear();
+                slot.decompile_cache_rev = slot.mutation_rev;
+            }
+            if let Some(pos) = slot.decompile_cache.iter().position(|(k, _)| k == &key) {
+                slot.decompile_cache.remove(pos);
+            }
+            slot.decompile_cache.push((key, value));
+            while slot.decompile_cache.len() > MAX_DECOMPILE_CACHE_ENTRIES {
+                slot.decompile_cache.remove(0);
+            }
         }
     }
 

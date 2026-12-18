@@ -2984,3 +2984,86 @@ async fn decompile_auto_af_raw_guards_journaling_and_lru_eviction() {
         assert!(!ids.contains(&id2.as_str()), "{listed}");
     }
 }
+
+#[tokio::test]
+async fn decompile_pagination_cache_reuses_and_invalidates_on_mutation() {
+    for t in transports() {
+        let s = Session::start(t, |_| {}).await;
+        s.ok(
+            "open_file",
+            json!({ "path": target(), "analysis": "basic" }),
+        )
+        .await;
+
+        // First slice populates the per-session LRU cache (`cached` absent/false).
+        let page1 = s
+            .call(
+                "decompile",
+                json!({
+                    "at": "entry0",
+                    "decompiler": "pseudo",
+                    "start_line": 1,
+                    "end_line": 3,
+                    "include_line_prefix": true,
+                    "include_callees": false
+                }),
+            )
+            .await
+            .expect("decompile page 1");
+        assert!(page1.is_error != Some(true), "{t:?}: {page1:?}");
+        let sc1 = page1.structured_content.as_ref().expect("page1 meta");
+        assert!(
+            sc1.get("cached").and_then(Value::as_bool) != Some(true),
+            "{t:?}: first call must not be cached: {sc1}"
+        );
+        let total = sc1["total_lines"].as_u64().unwrap_or(0);
+        assert!(total >= 1, "{t:?}: expected >= 1 line: {sc1}");
+
+        // Second slice at the same function (case-insensitive target) hits the cache.
+        let page2 = s
+            .call(
+                "decompile",
+                json!({
+                    "at": "ENTRY0",
+                    "decompiler": "pseudo",
+                    "start_line": 2,
+                    "end_line": 5,
+                    "include_line_prefix": true,
+                    "include_callees": false
+                }),
+            )
+            .await
+            .expect("decompile page 2");
+        assert!(page2.is_error != Some(true), "{t:?}: {page2:?}");
+        let sc2 = page2.structured_content.as_ref().expect("page2 meta");
+        assert_eq!(sc2["cached"], true, "{t:?}: second slice must hit cache: {sc2}");
+        assert_eq!(sc2["total_lines"], sc1["total_lines"], "{t:?}: {sc2}");
+
+        // Mutating the session (`rename_function` -> `record()`) invalidates the cache.
+        s.ok(
+            "rename_function",
+            json!({ "at": "entry0", "name": "cached_entry_renamed" }),
+        )
+        .await;
+        let page3 = s
+            .call(
+                "decompile",
+                json!({
+                    "at": "entry0",
+                    "decompiler": "pseudo",
+                    "start_line": 1,
+                    "end_line": 3,
+                    "include_line_prefix": true,
+                    "include_callees": false
+                }),
+            )
+            .await
+            .expect("decompile after mutation");
+        assert!(page3.is_error != Some(true), "{t:?}: {page3:?}");
+        let sc3 = page3.structured_content.as_ref().expect("page3 meta");
+        assert!(
+            sc3.get("cached").and_then(Value::as_bool) != Some(true),
+            "{t:?}: cache must invalidate after mutation: {sc3}"
+        );
+    }
+}
