@@ -1010,11 +1010,13 @@ impl RizinServer {
         &self,
         Parameters(p): Parameters<OpenFileParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let existing_project = p
-            .project
-            .as_deref()
-            .is_some_and(|proj| std::path::Path::new(proj).is_file());
+        let overwrite = p.overwrite.unwrap_or(false);
+        let existing_project = !overwrite
+            && p.project
+                .as_deref()
+                .is_some_and(|proj| std::path::Path::new(proj).is_file());
         let has_raw_arch = p.arch.as_deref().is_some_and(|a| !a.trim().is_empty());
+        let upgrade_on_reuse = p.analysis.is_some();
         let analysis = p.analysis.unwrap_or(if existing_project || has_raw_arch {
             AnalysisLevel::None
         } else {
@@ -1039,9 +1041,11 @@ impl RizinServer {
                 &p.path,
                 OpenOptions {
                     analysis,
+                    upgrade_on_reuse,
                     write: p.write.unwrap_or(false),
                     project: p.project,
                     journal_path: p.journal_path,
+                    overwrite,
                     new_session: p.new_session.unwrap_or(false),
                     reuse: p.reuse.unwrap_or(false),
                     client_id: p.client_id,

@@ -44,9 +44,15 @@ pub struct OpenFileParams {
     #[serde(default)]
     pub new_session: Option<bool>,
     /// Reuse an existing live session matching the same file/mode and acquire
-    /// an additional refcounted lease on it.
+    /// an additional refcounted lease on it. If `analysis` is explicitly set to
+    /// a deeper level than the reused session, analysis is upgraded in place.
     #[serde(default)]
     pub reuse: Option<bool>,
+    /// Discard any existing on-disk `project` (`.rzdb`) or `journal_path`
+    /// (`.rz`) and bypass session reuse instead of loading stale state.
+    /// Requires `--allow-write` and at least one of `project` or `journal_path`.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
     /// Optional caller label recorded with the acquired lease (shown in
     /// `list_sessions`).
     #[serde(default)]

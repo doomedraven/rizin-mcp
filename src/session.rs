@@ -63,6 +63,16 @@ impl AnalysisLevel {
             AnalysisLevel::Experimental => Some("aaaa"),
         }
     }
+
+    /// Monotonic depth rank (`None < Basic < Full < Experimental`).
+    pub fn rank(self) -> u8 {
+        match self {
+            AnalysisLevel::None => 0,
+            AnalysisLevel::Basic => 1,
+            AnalysisLevel::Full => 2,
+            AnalysisLevel::Experimental => 3,
+        }
+    }
 }
 
 /// Options controlling how [`SessionManager::open_with_options`] opens or
@@ -71,6 +81,11 @@ impl AnalysisLevel {
 pub struct OpenOptions {
     /// Initial analysis depth to run after opening.
     pub analysis: AnalysisLevel,
+    /// When `reuse` attaches to a live session whose current analysis level is
+    /// shallower than `analysis`, upgrade analysis in place and invalidate
+    /// cached views (defaults to `true`; MCP `open_file` sets this when the
+    /// caller explicitly provides `analysis`).
+    pub upgrade_on_reuse: bool,
     /// Open in write mode (requires `allow_write`).
     pub write: bool,
     /// Optional Rizin `.rzdb` project file to load (if existing) and bind for
@@ -79,6 +94,10 @@ pub struct OpenOptions {
     /// Optional append-only `.rz` mutation journal on disk (requires
     /// `allow_write`). Replayed if present on open and appended on mutations.
     pub journal_path: Option<String>,
+    /// Discard any existing on-disk `project` (`.rzdb`) or `journal_path`
+    /// (`.rz`) instead of loading/replaying it, and bypass session reuse.
+    /// Requires `allow_write` and at least one of `project` or `journal_path`.
+    pub overwrite: bool,
     /// Open as an additional concurrent session instead of replacing the active
     /// session (requires `--transport pipe` when another session is open).
     pub new_session: bool,
@@ -104,9 +123,11 @@ impl Default for OpenOptions {
     fn default() -> Self {
         Self {
             analysis: AnalysisLevel::Basic,
+            upgrade_on_reuse: true,
             write: false,
             project: None,
             journal_path: None,
+            overwrite: false,
             new_session: false,
             reuse: false,
             client_id: None,
@@ -832,6 +853,20 @@ impl SessionManager {
             }
             _ => None,
         };
+        if opts.overwrite {
+            if !self.config.allow_write {
+                return Err(RizinError::NotPermitted(
+                    "overwrite deletes existing project/journal files on disk; start the server with --allow-write"
+                        .into(),
+                ));
+            }
+            if project.is_none() && journal_path.is_none() {
+                return Err(RizinError::InvalidArgument {
+                    arg: "overwrite".into(),
+                    reason: "overwrite requires a project (.rzdb) or journal_path (.rz)".into(),
+                });
+            }
+        }
         let arch = match opts.arch.as_deref() {
             Some(a) if !a.trim().is_empty() => Some(crate::util::validate_arch(a)?),
             _ => None,
@@ -864,8 +899,11 @@ impl SessionManager {
         self.prune_dead_sessions().await;
 
         // 1. Reuse path: attach a new refcounted lease to an existing matching
-        // live session without re-spawning or re-analyzing.
+        // live session without re-spawning. If a deeper analysis level is
+        // requested (e.g. upgrading an existing `none` session to `basic`),
+        // run that analysis in place and invalidate cached views.
         if opts.reuse
+            && !opts.overwrite
             && let Some(ref key) = reuse_key
         {
             let existing = {
@@ -879,6 +917,32 @@ impl SessionManager {
             if let Some(managed) = existing {
                 let mut slot = managed.inner.lock().await;
                 if slot.session.as_ref().is_some_and(|s| s.backend.is_alive()) {
+                    let mut analysis_error = None;
+                    let mut upgraded = false;
+                    if opts.upgrade_on_reuse
+                        && let Some(sess) = slot.session.as_mut()
+                        && opts.analysis.rank() > sess.analysis.rank()
+                        && let Some(cmd) = opts.analysis.command()
+                    {
+                        let out = sess.backend.exec(cmd).await?;
+                        match check(cmd, out) {
+                            Ok(_) => {
+                                sess.analysis = opts.analysis;
+                            }
+                            Err(e) => {
+                                analysis_error = Some(e.to_string());
+                            }
+                        }
+                        upgraded = true;
+                    }
+                    if upgraded {
+                        slot.mutation_rev = slot.mutation_rev.saturating_add(1);
+                        slot.decompile_cache.clear();
+                        #[cfg(feature = "sqlite")]
+                        {
+                            slot.sqlite = None;
+                        }
+                    }
                     managed
                         .last_used_seq
                         .store(self.next_use_seq(), Ordering::Relaxed);
@@ -907,7 +971,7 @@ impl SessionManager {
                         write: sess.write,
                         analysis: sess.analysis,
                         info,
-                        analysis_error: None,
+                        analysis_error,
                         summary,
                     });
                 }
@@ -1020,7 +1084,49 @@ impl SessionManager {
             check(&cmd, backend.exec(&cmd).await?)?;
         }
 
-        if let Some(ref proj) = project
+        if opts.overwrite {
+            let remove_regular_file = |p: &Path, label: &str| -> Result<(), RizinError> {
+                match std::fs::symlink_metadata(p) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(RizinError::NotPermitted(format!(
+                                "refusing to overwrite symlinked {label}: {}",
+                                p.display()
+                            )));
+                        }
+                        if !meta.file_type().is_file() {
+                            return Err(RizinError::InvalidArgument {
+                                arg: p.to_string_lossy().into_owned(),
+                                reason: format!("overwrite target {label} is not a regular file"),
+                            });
+                        }
+                        std::fs::remove_file(p).map_err(|e| {
+                            RizinError::Io(format!(
+                                "failed to remove stale {label} {}: {e}",
+                                p.display()
+                            ))
+                        })?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(RizinError::Io(format!(
+                            "cannot stat {label} {}: {e}",
+                            p.display()
+                        )));
+                    }
+                }
+                Ok(())
+            };
+            if let Some(ref proj) = project {
+                remove_regular_file(Path::new(proj), "project")?;
+            }
+            if let Some(ref jpath) = journal_path {
+                remove_regular_file(jpath, "journal")?;
+            }
+        }
+
+        if !opts.overwrite
+            && let Some(ref proj) = project
             && Path::new(proj).is_file()
         {
             let qproj = crate::util::quote_arg(proj)?;
@@ -1057,7 +1163,8 @@ impl SessionManager {
         }
         // Replay any existing on-disk `.rz` journal so annotations survive crashes/restarts.
         let mut replayed_journal: Vec<String> = Vec::new();
-        if let Some(ref jpath) = journal_path
+        if !opts.overwrite
+            && let Some(ref jpath) = journal_path
             && jpath.is_file()
         {
             let meta = std::fs::metadata(jpath).map_err(|e| {
@@ -2252,6 +2359,154 @@ mod tests {
             .await;
         assert!(matches!(err, Err(RizinError::NotPermitted(_))));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn analysis_level_rank_is_strictly_monotonic() {
+        assert!(AnalysisLevel::None.rank() < AnalysisLevel::Basic.rank());
+        assert!(AnalysisLevel::Basic.rank() < AnalysisLevel::Full.rank());
+        assert!(AnalysisLevel::Full.rank() < AnalysisLevel::Experimental.rank());
+    }
+
+    #[tokio::test]
+    async fn overwrite_requires_allow_write_and_target_path() {
+        let ro_mgr = SessionManager::new(ServerConfig::default());
+        let err = ro_mgr
+            .open_with_options(
+                "malloc://16",
+                OpenOptions {
+                    analysis: AnalysisLevel::None,
+                    project: Some("analysis.rzdb".into()),
+                    overwrite: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(err, Err(RizinError::NotPermitted(_))));
+
+        let rw_mgr = SessionManager::new(ServerConfig {
+            allow_write: true,
+            ..Default::default()
+        });
+        let err2 = rw_mgr
+            .open_with_options(
+                "malloc://16",
+                OpenOptions {
+                    analysis: AnalysisLevel::None,
+                    overwrite: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(err2, Err(RizinError::InvalidArgument { .. })));
+    }
+
+    #[tokio::test]
+    async fn reuse_upgrades_analysis_and_overwrite_replaces_stale_project() {
+        if std::process::Command::new("rizin")
+            .arg("-v")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "rizin-mcp-upgrade-overwrite-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let proj = base.join("stage.rzdb");
+        let journal = base.join("stage.rz");
+        let proj_str = proj.to_string_lossy().into_owned();
+        let journal_str = journal.to_string_lossy().into_owned();
+
+        let mgr = SessionManager::new(ServerConfig {
+            allow_write: true,
+            allowed_roots: vec![base.clone()],
+            ..Default::default()
+        });
+
+        // 1. Open with AnalysisLevel::None, then reuse without upgrade -> stays None.
+        let o1 = mgr
+            .open_with_options(
+                "malloc://64",
+                OpenOptions {
+                    analysis: AnalysisLevel::None,
+                    upgrade_on_reuse: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(o1.analysis, AnalysisLevel::None);
+
+        let o2 = mgr
+            .open_with_options(
+                "malloc://64",
+                OpenOptions {
+                    analysis: AnalysisLevel::Basic,
+                    upgrade_on_reuse: false,
+                    reuse: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(o2.reused);
+        assert_eq!(o2.session_id, o1.session_id);
+        assert_eq!(o2.analysis, AnalysisLevel::None);
+
+        // 2. Reuse with explicit upgrade_on_reuse=true + AnalysisLevel::Basic -> upgrades in place.
+        let o3 = mgr
+            .open_with_options(
+                "malloc://64",
+                OpenOptions {
+                    analysis: AnalysisLevel::Basic,
+                    upgrade_on_reuse: true,
+                    reuse: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(o3.reused);
+        assert_eq!(o3.session_id, o1.session_id);
+        assert_eq!(o3.analysis, AnalysisLevel::Basic);
+        assert!(o3.analysis_error.is_none());
+
+        // 3. Overwrite removes stale .rzdb/.rz on disk instead of loading via Po.
+        std::fs::write(&proj, b"corrupt-stale-project-bytes").unwrap();
+        std::fs::write(&journal, b"afn stale_fn @ 0x0\n").unwrap();
+        let o4 = mgr
+            .open_with_options(
+                "malloc://64",
+                OpenOptions {
+                    analysis: AnalysisLevel::Basic,
+                    project: Some(proj_str),
+                    journal_path: Some(journal_str),
+                    overwrite: true,
+                    reuse: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!o4.reused);
+        assert!(
+            !proj.exists(),
+            "stale project file must be removed on overwrite"
+        );
+        assert!(
+            !journal.exists(),
+            "stale journal file must be removed on overwrite"
+        );
+
+        let _ = mgr.close().await;
         let _ = std::fs::remove_dir_all(&base);
     }
 }
