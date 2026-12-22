@@ -5,12 +5,12 @@ in pure Rust, that exposes the [Rizin](https://rizin.re) reverse-engineering
 framework to MCP-capable clients (Claude Desktop, IDE assistants, etc.).
 
 It runs Rizin **in-process** through its C library by default — or, optionally,
-by driving a `rizin` subprocess over the pipe interface — and surfaces 85
+by driving a `rizin` subprocess over the pipe interface — and surfaces 86
 focused tools (binary info & headers, disassembly, decompilation via rz-ghidra
 or jsdec, cross-references, strings, hashing, search, byte diffing, function
 signatures & FLIRT, RzIL emulation, function summaries, and, when enabled,
 annotation, patching, and debugging), 9 resources, and 3 guided prompts. By
-default 62 tools are offered; see *Security*.
+default 63 tools are offered; see *Security*.
 
 Built on the official [Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk)
 (`rmcp` 3), which speaks the MCP revisions from 2024-11-05 to 2026-07-28: clients
@@ -211,8 +211,12 @@ produces the full listing, which the server then slices.
   shipped with Rizin, while `flirt_apply`/`flirt_dump`/`flirt_create` work with
   individual `.sig`/`.pat` files. The two apply tools return how many functions
   the signatures named; a missing file is an error, even though `Fs` itself
-  reports success for it before Rizin 0.10. (`function_signature_bytes` is
-  unrelated to FLIRT — it just returns a function's masked byte pattern.)
+  reports success for it before Rizin 0.10. Since Rizin 0.10,
+  `flirt_apply_sigdb` also fails, with Rizin's reason, where no function is
+  analyzed or no signature file is found for the binary or the filter; with
+  an empty sigdb it still returns no match and the `hint`.
+  (`function_signature_bytes` is unrelated to FLIRT — it just returns a
+  function's masked byte pattern.)
 - **Silhouette.** `silhouette`/`silhouette_test` drive the
   [rz-silhouette](https://github.com/rizinorg/rz-silhouette) plugin's `sil`
   command, which fetches symbols/hints from a Rizin Silhouette server. It needs

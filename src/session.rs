@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::backend::{Backend, check, parse_json};
+use crate::backend::{Backend, check, check_strict, parse_json};
 use crate::config::{ServerConfig, Transport};
 use crate::error::RizinError;
 use crate::pipe::RizinPipe;
@@ -79,8 +79,10 @@ impl AnalysisLevel {
 /// attaches to a session.
 #[derive(Clone, Debug)]
 pub struct OpenOptions {
-    /// Initial analysis depth to run after opening.
-    pub analysis: AnalysisLevel,
+    /// Initial analysis depth to run after opening. `None` defaults to
+    /// [`AnalysisLevel::None`] when loading an existing `project` `.rzdb` or
+    /// setting `arch`, and [`AnalysisLevel::Basic`] otherwise.
+    pub analysis: Option<AnalysisLevel>,
     /// When `reuse` attaches to a live session whose current analysis level is
     /// shallower than `analysis`, upgrade analysis in place and invalidate
     /// cached views (defaults to `true`; MCP `open_file` sets this when the
@@ -122,7 +124,7 @@ pub struct OpenOptions {
 impl Default for OpenOptions {
     fn default() -> Self {
         Self {
-            analysis: AnalysisLevel::Basic,
+            analysis: None,
             upgrade_on_reuse: true,
             write: false,
             project: None,
@@ -138,7 +140,6 @@ impl Default for OpenOptions {
         }
     }
 }
-
 /// A single open Rizin session.
 struct Session {
     backend: Backend,
@@ -230,11 +231,24 @@ struct ReuseKey {
     base_addr: Option<u64>,
 }
 
+/// Inspectable metadata mirrored outside the per-session command mutex so
+/// `list_sessions` and reuse matching never block on in-flight Rizin commands.
+struct SessionMeta {
+    file: String,
+    project: Option<String>,
+    journal_path: Option<String>,
+    write: bool,
+    analysis: AnalysisLevel,
+    leases: BTreeMap<String, String>,
+    reuse_key: Option<ReuseKey>,
+    alive: bool,
+}
+
 /// One managed session entry in the pool, with its own command mutex,
 /// refcounted leases, and lease-isolated Python REPL workers.
 struct ManagedSession {
     id: String,
-    reuse_key: Option<ReuseKey>,
+    meta: std::sync::RwLock<SessionMeta>,
     /// Monotonic usage sequence updated on open, reuse, and command dispatch
     /// so `--evict-lru` evicts the least-recently-used session deterministically.
     last_used_seq: AtomicU64,
@@ -243,6 +257,22 @@ struct ManagedSession {
     /// Stored outside `inner` so Python `rz.*` callbacks into `SessionManager`
     /// never deadlock on `inner`.
     repls: Mutex<BTreeMap<String, Arc<Mutex<crate::python::PythonRepl>>>>,
+}
+
+impl ManagedSession {
+    fn read_meta(&self) -> std::sync::RwLockReadGuard<'_, SessionMeta> {
+        self.meta.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_meta(&self) -> std::sync::RwLockWriteGuard<'_, SessionMeta> {
+        self.meta.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn mark_meta_dead(&self) {
+        let mut meta = self.write_meta();
+        meta.alive = false;
+        meta.leases.clear();
+    }
 }
 
 /// Maximum number of full decompilation outputs cached per session for
@@ -567,7 +597,9 @@ impl SessionManager {
         format!("l{n}")
     }
 
-    fn effective_max_sessions(&self) -> usize {
+    /// Effective session limit for the configured transport (`1` for `api`,
+    /// `--max-sessions` for `pipe`).
+    pub fn effective_max_sessions(&self) -> usize {
         match self.config.transport {
             Transport::Api => 1,
             Transport::Pipe => self.config.max_sessions.max(1),
@@ -590,7 +622,7 @@ impl SessionManager {
         self.open_with_options(
             path,
             OpenOptions {
-                analysis,
+                analysis: Some(analysis),
                 write,
                 ..Default::default()
             },
@@ -629,7 +661,7 @@ impl SessionManager {
             bytes,
             name,
             OpenOptions {
-                analysis,
+                analysis: Some(analysis),
                 write,
                 ..Default::default()
             },
@@ -665,9 +697,10 @@ impl SessionManager {
     }
 
     /// Validate URI scheme capabilities (`--allow-debug`, `--no-raw`) and
-    /// filesystem containment (`--allowed-root`) before opening `path`.
-    fn validate_open_target(&self, path: &str, is_temp_data: bool) -> Result<(), RizinError> {
-        if path == EMPTY_SESSION || is_temp_data {
+    /// filesystem containment (`--allowed-root`) for `path` without requiring
+    /// plain paths to exist on disk.
+    fn validate_open_target_policy(&self, path: &str) -> Result<(), RizinError> {
+        if path == EMPTY_SESSION {
             return Ok(());
         }
         if let Some(scheme) = uri_scheme(path) {
@@ -721,9 +754,22 @@ impl SessionManager {
                 }
             }
         }
-
         // Plain filesystem path: enforce --allowed-root before probing existence.
         crate::util::validate_contained_path(path, &self.config.allowed_roots)?;
+        Ok(())
+    }
+
+    /// Validate URI scheme capabilities (`--allow-debug`, `--no-raw`),
+    /// filesystem containment (`--allowed-root`), and existence before opening
+    /// `path`.
+    fn validate_open_target(&self, path: &str, is_temp_data: bool) -> Result<(), RizinError> {
+        if path == EMPTY_SESSION || is_temp_data {
+            return Ok(());
+        }
+        self.validate_open_target_policy(path)?;
+        if uri_scheme(path).is_some() {
+            return Ok(());
+        }
         if !Path::new(path).exists() {
             return Err(RizinError::FileNotFound(path.to_string()));
         }
@@ -736,6 +782,104 @@ impl SessionManager {
             });
         }
         Ok(())
+    }
+
+    /// Inspect a plain-text `.rzdb` project's `/core/file` section before
+    /// executing `Po` so disallowed URIs (`dbg://`, `http://`, `file://`, ...)
+    /// and out-of-root targets are rejected before Rizin opens them.
+    fn validate_project_file_pre_open(&self, proj: &str) -> Result<(), RizinError> {
+        use std::io::{BufRead, BufReader, Read};
+        let mut file = std::fs::File::open(proj)
+            .map_err(|e| RizinError::Io(format!("cannot open project '{proj}': {e}")))?;
+        let mut magic = [0u8; 2];
+        let n = file
+            .read(&mut magic)
+            .map_err(|e| RizinError::Io(format!("cannot read project '{proj}': {e}")))?;
+        // Gzip-compressed `.rzdb` (`prj.compress=true`): post-`Po` `olj` check
+        // enforces URI and `--allowed-root` policy on every opened descriptor.
+        if n == 2 && magic == [0x1f, 0x8b] {
+            return Ok(());
+        }
+        drop(file);
+
+        let file = std::fs::File::open(proj)
+            .map_err(|e| RizinError::Io(format!("cannot open project '{proj}': {e}")))?;
+        let proj_dir = Path::new(proj).parent();
+        let mut in_core_file = false;
+        let mut plain_candidates: Vec<(String, bool)> = Vec::new();
+        for line in BufReader::new(file).lines() {
+            let Ok(line) = line else {
+                return Ok(());
+            };
+            let trimmed = line.trim();
+            if trimmed.starts_with('/') {
+                if in_core_file {
+                    break;
+                }
+                in_core_file = trimmed == "/core/file";
+                continue;
+            }
+            if !in_core_file {
+                continue;
+            }
+            let Some((key, val)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let val = val.trim();
+            if val.is_empty() || val == EMPTY_SESSION {
+                continue;
+            }
+            if matches!(key, "raw" | "absolute" | "relative") {
+                if uri_scheme(val).is_some() {
+                    self.validate_open_target_policy(val)?;
+                } else {
+                    let resolved = if key == "relative"
+                        && !Path::new(val).is_absolute()
+                        && let Some(dir) = proj_dir
+                    {
+                        dir.join(val).to_string_lossy().into_owned()
+                    } else {
+                        val.to_string()
+                    };
+                    let exists = Path::new(&resolved).exists();
+                    plain_candidates.push((resolved, exists));
+                }
+            }
+        }
+        if !self.config.allowed_roots.is_empty() && !plain_candidates.is_empty() {
+            let mut any_allowed = false;
+            let mut first_err = None;
+            for (cand, exists) in &plain_candidates {
+                match crate::util::validate_contained_path(cand, &self.config.allowed_roots) {
+                    Ok(()) => any_allowed = true,
+                    Err(e) => {
+                        if *exists {
+                            return Err(e);
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if !any_allowed && let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetch `ij` binary info while propagating transport death/timeout errors.
+    async fn fetch_open_info(backend: &Backend) -> Result<Value, RizinError> {
+        match backend.cmdj("ij").await {
+            Ok(v) => Ok(v),
+            Err(
+                RizinError::EmptyJson { .. }
+                | RizinError::Json { .. }
+                | RizinError::CommandFailed { .. },
+            ) if backend.is_alive() => Ok(Value::Null),
+            Err(e) => Err(e),
+        }
     }
 
     fn validate_project_path(&self, project: &str) -> Result<String, RizinError> {
@@ -766,15 +910,11 @@ impl SessionManager {
         let target = if path == EMPTY_SESSION || uri_scheme(path).is_some() {
             path.to_string()
         } else {
-            std::fs::canonicalize(path)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| path.to_string())
+            crate::util::resolve_path_for_key(path)
         };
-        let proj = project.as_ref().map(|p| {
-            std::fs::canonicalize(p)
-                .map(|c| c.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| p.clone())
-        });
+        let proj = project
+            .as_ref()
+            .map(|p| crate::util::resolve_path_for_key(p));
         Some(ReuseKey {
             target,
             write,
@@ -785,8 +925,10 @@ impl SessionManager {
         })
     }
 
-    /// Prune any dead sessions from `pool` (recording `last_ended` if the active
-    /// session died). Caller must hold `open_lock`.
+    /// Prune any idle dead sessions from `pool` (recording `last_ended` if the
+    /// active session died). Uses `try_lock` so busy sessions running long
+    /// commands never block concurrent opens or closes. Caller must hold
+    /// `open_lock`.
     async fn prune_dead_sessions(&self) {
         let entries: Vec<Arc<ManagedSession>> = {
             let pool = self.pool.read().await;
@@ -794,9 +936,12 @@ impl SessionManager {
         };
         for entry in entries {
             let dead_info = {
-                let mut slot = entry.inner.lock().await;
+                let Ok(mut slot) = entry.inner.try_lock() else {
+                    continue;
+                };
                 if slot.session.as_ref().is_some_and(|s| !s.backend.is_alive()) {
                     slot.end(RizinError::SessionClosed.to_string());
+                    entry.mark_meta_dead();
                 }
                 if slot.session.is_none() {
                     Some((
@@ -836,9 +981,16 @@ impl SessionManager {
         }
         self.validate_open_target(path, data.is_some())?;
         let project = match opts.project.as_deref() {
-            Some(p) if !p.trim().is_empty() => Some(self.validate_project_path(p)?),
+            Some(p) if !p.trim().is_empty() => Some(self.validate_project_path(p.trim())?),
             _ => None,
         };
+        let existing_project =
+            !opts.overwrite && project.as_deref().is_some_and(|p| Path::new(p).is_file());
+        if let Some(ref proj) = project
+            && existing_project
+        {
+            self.validate_project_file_pre_open(proj)?;
+        }
         let journal_path = match opts.journal_path.as_deref() {
             Some(jp) if !jp.trim().is_empty() => {
                 if !self.config.allow_write {
@@ -876,6 +1028,13 @@ impl SessionManager {
             None => None,
         };
         let base_addr = opts.base_addr;
+        let analysis = opts
+            .analysis
+            .unwrap_or(if existing_project || arch.is_some() {
+                AnalysisLevel::None
+            } else {
+                AnalysisLevel::Basic
+            });
         let reuse_key = Self::reuse_key(
             path,
             opts.write,
@@ -911,7 +1070,10 @@ impl SessionManager {
                 pool.order
                     .iter()
                     .filter_map(|id| pool.sessions.get(id))
-                    .find(|m| m.reuse_key.as_ref() == Some(key))
+                    .find(|m| {
+                        let meta = m.read_meta();
+                        meta.alive && meta.reuse_key.as_ref() == Some(key)
+                    })
                     .cloned()
             };
             if let Some(managed) = existing {
@@ -919,15 +1081,17 @@ impl SessionManager {
                 if slot.session.as_ref().is_some_and(|s| s.backend.is_alive()) {
                     let mut analysis_error = None;
                     let mut upgraded = false;
+                    let target_analysis = opts.analysis.unwrap_or(analysis);
                     if opts.upgrade_on_reuse
                         && let Some(sess) = slot.session.as_mut()
-                        && opts.analysis.rank() > sess.analysis.rank()
-                        && let Some(cmd) = opts.analysis.command()
+                        && target_analysis.rank() > sess.analysis.rank()
+                        && let Some(cmd) = target_analysis.command()
                     {
                         let out = sess.backend.exec(cmd).await?;
                         match check(cmd, out) {
                             Ok(_) => {
-                                sess.analysis = opts.analysis;
+                                sess.analysis = target_analysis;
+                                managed.write_meta().analysis = target_analysis;
                             }
                             Err(e) => {
                                 analysis_error = Some(e.to_string());
@@ -943,14 +1107,38 @@ impl SessionManager {
                             slot.sqlite = None;
                         }
                     }
+                    let sess = slot.session.as_ref().expect("checked above");
                     managed
                         .last_used_seq
                         .store(self.next_use_seq(), Ordering::Relaxed);
+                    let info = match Self::fetch_open_info(&sess.backend).await {
+                        Ok(info) => info,
+                        Err(e) => {
+                            if !sess.backend.is_alive() {
+                                let reason = e.to_string();
+                                slot.end(reason.clone());
+                                managed.mark_meta_dead();
+                                let jfile = slot.journal_file.clone();
+                                let journal = slot.journal.clone();
+                                drop(slot);
+                                self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                                    .await;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    let file = sess.file.clone();
+                    let bound_project = sess.project.clone();
+                    let write = sess.write;
+                    let sess_analysis = sess.analysis;
                     let lease_id = self.alloc_lease_id();
-                    slot.leases.insert(lease_id.clone(), client_label);
+                    slot.leases.insert(lease_id.clone(), client_label.clone());
                     let lease_count = slot.leases.len();
+                    managed
+                        .write_meta()
+                        .leases
+                        .insert(lease_id.clone(), client_label);
                     let sess = slot.session.as_ref().expect("checked above");
-                    let info = sess.backend.cmdj("ij").await.unwrap_or(Value::Null);
                     let summary = if opts.include_summary {
                         Some(Self::collect_triage_summary(&sess.backend).await)
                     } else {
@@ -962,14 +1150,14 @@ impl SessionManager {
                         lease_count,
                         reused: true,
                         evicted_session_id: None,
-                        file: sess.file.clone(),
-                        project: sess.project.clone(),
+                        file,
+                        project: bound_project,
                         journal_path: slot
                             .journal_path
                             .as_ref()
                             .map(|p| p.to_string_lossy().into_owned()),
-                        write: sess.write,
-                        analysis: sess.analysis,
+                        write,
+                        analysis: sess_analysis,
                         info,
                         analysis_error,
                         summary,
@@ -980,8 +1168,15 @@ impl SessionManager {
 
         // 2. Replacement vs concurrent session policy.
         let replacing_active = !opts.new_session;
-        let current_active = { self.pool.read().await.active.clone() };
-        let live_count = { self.pool.read().await.sessions.len() };
+        let (current_active, live_count) = {
+            let pool = self.pool.read().await;
+            let active_entry = pool
+                .active
+                .as_deref()
+                .and_then(|id| pool.sessions.get(id))
+                .cloned();
+            (active_entry, pool.sessions.len())
+        };
         let will_replace = replacing_active && current_active.is_some();
         let resulting_count = if will_replace {
             live_count
@@ -1018,6 +1213,7 @@ impl SessionManager {
                         {
                             let mut slot = victim.inner.lock().await;
                             slot.end("evicted (LRU max_sessions)".into());
+                            victim.mark_meta_dead();
                         }
                         victim.repls.lock().await.clear();
                         evicted_session_id = Some(victim.id.clone());
@@ -1038,13 +1234,27 @@ impl SessionManager {
             }
         }
 
+        // Refuse to silently replace a session shared by multiple active leases.
+        if will_replace && let Some(ref old) = current_active {
+            let active_leases = {
+                let meta = old.read_meta();
+                if meta.alive { meta.leases.len() } else { 0 }
+            };
+            if active_leases > 1 {
+                return Err(RizinError::NotPermitted(format!(
+                    "active session '{}' has {active_leases} active leases; pass new_session=true or release/force-close its leases first",
+                    old.id
+                )));
+            }
+        }
+
         // Tear down the replaced active session BEFORE spawning the new backend
         // (mandatory for Transport::Api so the previous core is freed first).
-        if will_replace && let Some(old_id) = current_active {
+        if will_replace && let Some(old) = current_active {
             let removed = {
                 let mut pool = self.pool.write().await;
                 pool.last_ended = None;
-                pool.remove(&old_id)
+                pool.remove(&old.id)
             };
             if let Some(old) = removed {
                 {
@@ -1052,6 +1262,7 @@ impl SessionManager {
                     slot.ended = None;
                     slot.session = None;
                     slot.leases.clear();
+                    old.mark_meta_dead();
                     #[cfg(feature = "sqlite")]
                     {
                         slot.sqlite = None;
@@ -1125,35 +1336,36 @@ impl SessionManager {
             }
         }
 
-        if !opts.overwrite
-            && let Some(ref proj) = project
-            && Path::new(proj).is_file()
+        if let Some(ref proj) = project
+            && existing_project
         {
             let qproj = crate::util::quote_arg(proj)?;
             let cmd = format!("Po {qproj}");
-            check(&cmd, backend.exec(&cmd).await?)?;
+            check_strict(&cmd, backend.exec(&cmd).await?)?;
             // Loading a `.rzdb` project can overwrite `scr.*`/`asm.*`/`hex.*`
             // eval vars with whatever was saved; re-apply our agentic defaults
             // and optional `--rizinrc` so output stays clean and deterministic.
             self.apply_agent_config(&backend).await?;
-            // If --allowed-root is active, verify the project did not reopen a
-            // binary outside the allowed roots.
-            if !self.config.allowed_roots.is_empty()
-                && let Ok(ij) = backend.cmdj("ij").await
-                && let Some(loaded_file) = ij
-                    .get("core")
-                    .and_then(|c| c.get("file"))
-                    .and_then(Value::as_str)
-                && !loaded_file.is_empty()
-                && loaded_file != EMPTY_SESSION
-                && uri_scheme(loaded_file).is_none()
-            {
-                crate::util::validate_contained_path(loaded_file, &self.config.allowed_roots)?;
+            // Fail-closed: validate every IO descriptor reopened by `Po`
+            // against URI capability and `--allowed-root` policies.
+            let opened = backend.cmdj("olj").await?;
+            let descs = opened.as_array().ok_or_else(|| {
+                RizinError::NotPermitted(
+                    "could not verify files opened by project (olj did not return an array)".into(),
+                )
+            })?;
+            for desc in descs {
+                if let Some(uri) = desc.get("uri").and_then(Value::as_str)
+                    && !uri.is_empty()
+                    && uri != EMPTY_SESSION
+                {
+                    self.validate_open_target_policy(uri)?;
+                }
             }
         }
 
         let mut analysis_error = None;
-        if let Some(cmd) = opts.analysis.command() {
+        if let Some(cmd) = analysis.command() {
             // A hard failure (backend died/timeout) fails the open; a failure
             // reported by Rizin leaves a usable, partly analyzed file.
             let out = backend.exec(cmd).await?;
@@ -1188,11 +1400,25 @@ impl SessionManager {
                 }
             }
         }
-        let info = backend.cmdj("ij").await.unwrap_or(Value::Null);
+        let info = Self::fetch_open_info(&backend).await?;
         let summary = if opts.include_summary {
             Some(Self::collect_triage_summary(&backend).await)
         } else {
             None
+        };
+
+        let effective_file = if path == EMPTY_SESSION
+            && existing_project
+            && let Some(loaded) = info
+                .get("core")
+                .and_then(|c| c.get("file"))
+                .and_then(Value::as_str)
+            && !loaded.is_empty()
+            && loaded != EMPTY_SESSION
+        {
+            loaded.to_string()
+        } else {
+            path.to_string()
         };
 
         let session_id = self.alloc_session_id();
@@ -1205,20 +1431,29 @@ impl SessionManager {
             .map(|p| p.to_string_lossy().into_owned());
         let session = Session {
             backend,
-            file: path.to_string(),
+            file: effective_file.clone(),
             project: project.clone(),
             write: opts.write,
-            analysis: opts.analysis,
+            analysis,
             _data: data,
         };
         let managed = Arc::new(ManagedSession {
             id: session_id.clone(),
-            reuse_key,
+            meta: std::sync::RwLock::new(SessionMeta {
+                file: effective_file.clone(),
+                project: project.clone(),
+                journal_path: journal_path_str.clone(),
+                write: opts.write,
+                analysis,
+                leases: leases.clone(),
+                reuse_key,
+                alive: true,
+            }),
             last_used_seq: AtomicU64::new(self.next_use_seq()),
             inner: Mutex::new(Slot {
                 session: Some(session),
                 ended: None,
-                journal_file: Some(path.to_string()),
+                journal_file: Some(effective_file.clone()),
                 journal_path,
                 journal: replayed_journal,
                 leases,
@@ -1238,7 +1473,7 @@ impl SessionManager {
             pool.insert(managed, make_active);
             pool.last_ended = None;
             if !opts.new_session {
-                pool.last_journal_file = Some(path.to_string());
+                pool.last_journal_file = Some(effective_file.clone());
                 pool.last_journal.clear();
             }
         }
@@ -1249,11 +1484,11 @@ impl SessionManager {
             lease_count: 1,
             reused: false,
             evicted_session_id,
-            file: path.to_string(),
+            file: effective_file,
             project,
             journal_path: journal_path_str,
             write: opts.write,
-            analysis: opts.analysis,
+            analysis,
             info,
             analysis_error,
             summary,
@@ -1386,12 +1621,13 @@ impl SessionManager {
         &self,
         session_id: Option<&str>,
     ) -> Result<Option<Arc<ManagedSession>>, RizinError> {
-        let scoped = if session_id.is_some() {
+        let explicit = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let scoped = if explicit.is_some() {
             None
         } else {
             Self::current_scoped_session()
         };
-        let requested = session_id.or(scoped.as_deref());
+        let requested = explicit.or(scoped.as_deref());
         let pool = self.pool.read().await;
         let resolved = match requested {
             Some(id) => match pool.sessions.get(id) {
@@ -1499,8 +1735,28 @@ impl SessionManager {
             let quoted = crate::util::quote_arg(&proj)?;
             let cmd = format!("Ps {quoted}");
             if let Some(sess) = slot.session.as_ref() {
-                let out = sess.backend.exec(&cmd).await?;
-                check(&cmd, out)?;
+                let res = sess.backend.exec(&cmd).await;
+                if !sess.backend.is_alive() {
+                    let reason = match &res {
+                        Err(e) => e.to_string(),
+                        Ok(_) => RizinError::SessionClosed.to_string(),
+                    };
+                    slot.end(reason.clone());
+                    managed.mark_meta_dead();
+                    let jfile = slot.journal_file.clone();
+                    let journal = slot.journal.clone();
+                    drop(slot);
+                    self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                        .await;
+                    return Err(match res {
+                        Err(e) => e,
+                        Ok(_) => RizinError::SessionClosed,
+                    });
+                }
+                check_strict(&cmd, res?)?;
+                std::fs::metadata(&proj).map_err(|e| {
+                    RizinError::Io(format!("the project was not written to {proj}: {e}"))
+                })?;
             }
             saved_project = Some(proj);
         }
@@ -1513,6 +1769,7 @@ impl SessionManager {
         if force {
             slot.leases.clear();
         }
+        managed.write_meta().leases = slot.leases.clone();
 
         if !slot.leases.is_empty() {
             let remaining = slot.leases.len();
@@ -1533,6 +1790,7 @@ impl SessionManager {
         let journal = slot.journal.clone();
         slot.ended = None;
         slot.session = None;
+        managed.mark_meta_dead();
         #[cfg(feature = "sqlite")]
         {
             slot.sqlite = None;
@@ -1560,6 +1818,9 @@ impl SessionManager {
     }
 
     /// List all open sessions with their active/alive flags and lease counts.
+    ///
+    /// Reads mirrored session metadata so in-flight Rizin commands on one
+    /// session do not stall `list_sessions`.
     pub async fn list_sessions(&self) -> Vec<SessionSummary> {
         let (entries, active) = {
             let pool = self.pool.read().await;
@@ -1572,27 +1833,45 @@ impl SessionManager {
         };
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
-            let slot = entry.inner.lock().await;
-            if let Some(sess) = slot.session.as_ref() {
-                let mut clients: Vec<String> = slot.leases.values().cloned().collect();
+            let (file, project, journal_path, write, analysis, lease_count, clients, mut alive) = {
+                let meta = entry.read_meta();
+                if !meta.alive {
+                    continue;
+                }
+                let mut clients: Vec<String> = meta.leases.values().cloned().collect();
                 clients.sort();
                 clients.dedup();
-                out.push(SessionSummary {
-                    session_id: entry.id.clone(),
-                    file: sess.file.clone(),
-                    project: sess.project.clone(),
-                    journal_path: slot
-                        .journal_path
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned()),
-                    write: sess.write,
-                    analysis: sess.analysis,
-                    active: active.as_deref() == Some(entry.id.as_str()),
-                    alive: sess.backend.is_alive(),
-                    lease_count: slot.leases.len(),
+                (
+                    meta.file.clone(),
+                    meta.project.clone(),
+                    meta.journal_path.clone(),
+                    meta.write,
+                    meta.analysis,
+                    meta.leases.len(),
                     clients,
-                });
+                    meta.alive,
+                )
+            };
+            // Opportunistically refresh `alive` when the session is idle without
+            // blocking on an in-flight command.
+            if let Ok(slot) = entry.inner.try_lock() {
+                match slot.session.as_ref() {
+                    Some(sess) => alive = sess.backend.is_alive(),
+                    None => continue,
+                }
             }
+            out.push(SessionSummary {
+                session_id: entry.id.clone(),
+                file,
+                project,
+                journal_path,
+                write,
+                analysis,
+                active: active.as_deref() == Some(entry.id.as_str()),
+                alive,
+                lease_count,
+                clients,
+            });
         }
         out
     }
@@ -1627,7 +1906,12 @@ impl SessionManager {
         let Some(sess) = slot.session.as_mut() else {
             return Err(RizinError::SessionClosed);
         };
-        sess.project = Some(project);
+        sess.project = Some(project.clone());
+        let mut meta = managed.write_meta();
+        meta.project = Some(project.clone());
+        if let Some(ref mut key) = meta.reuse_key {
+            key.project = Some(crate::util::resolve_path_for_key(&project));
+        }
         Ok(())
     }
 
@@ -1859,13 +2143,17 @@ impl SessionManager {
 
     /// The file of the target (or last closed active) session and the
     /// state-changing commands recorded for it, in order.
-    pub async fn journal(&self) -> (Option<String>, Vec<String>) {
-        if let Ok(Some(managed)) = self.resolve_entry(None).await {
+    ///
+    /// # Errors
+    /// Returns [`RizinError::InvalidArgument`] if an explicit scoped
+    /// `session_id` is unknown.
+    pub async fn journal(&self) -> Result<(Option<String>, Vec<String>), RizinError> {
+        if let Some(managed) = self.resolve_entry(None).await? {
             let slot = managed.inner.lock().await;
-            return (slot.journal_file.clone(), slot.journal.clone());
+            return Ok((slot.journal_file.clone(), slot.journal.clone()));
         }
         let pool = self.pool.read().await;
-        (pool.last_journal_file.clone(), pool.last_journal.clone())
+        Ok((pool.last_journal_file.clone(), pool.last_journal.clone()))
     }
 
     /// A snapshot of the active (or scoped) session state.
@@ -1910,6 +2198,7 @@ impl SessionManager {
         if slot.session.as_ref().is_some_and(|s| !s.backend.is_alive()) {
             let reason = RizinError::SessionClosed.to_string();
             slot.end(reason.clone());
+            managed.mark_meta_dead();
             let jfile = slot.journal_file.clone();
             let journal = slot.journal.clone();
             drop(slot);
@@ -2067,6 +2356,7 @@ impl SessionManager {
         if !session.backend.is_alive() {
             let reason = RizinError::SessionClosed.to_string();
             slot.end(reason.clone());
+            managed.mark_meta_dead();
             let jfile = slot.journal_file.clone();
             let journal = slot.journal.clone();
             drop(slot);
@@ -2081,6 +2371,7 @@ impl SessionManager {
                 Ok(_) => RizinError::SessionClosed.to_string(),
             };
             slot.end(reason.clone());
+            managed.mark_meta_dead();
             let jfile = slot.journal_file.clone();
             let journal = slot.journal.clone();
             drop(slot);
@@ -2268,6 +2559,17 @@ mod tests {
         assert!(matches!(err, Err(RizinError::InvalidArgument { .. })));
         let err = mgr.close_session(Some("s999"), None, false, false).await;
         assert!(matches!(err, Err(RizinError::InvalidArgument { .. })));
+        let err = mgr
+            .scope_session(Some("s999".into()), async { mgr.journal().await })
+            .await;
+        assert!(matches!(err, Err(RizinError::InvalidArgument { .. })));
+        // Whitespace/empty session_id normalizes to active session (no file open).
+        assert!(mgr.state_for(Some("   ")).await.is_ok());
+        assert!(
+            mgr.close_session(Some(""), None, false, false)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -2351,13 +2653,50 @@ mod tests {
             .open_with_options(
                 "malloc://16",
                 OpenOptions {
-                    analysis: AnalysisLevel::None,
+                    analysis: Some(AnalysisLevel::None),
                     project: Some(outside.join("escape.rzdb").to_string_lossy().into_owned()),
                     ..Default::default()
                 },
             )
             .await;
         assert!(matches!(err, Err(RizinError::NotPermitted(_))));
+
+        // Plain-text `.rzdb` referencing disallowed URIs or outside files is
+        // rejected before `Po` executes.
+        let file_out_uri = format!("file://{}", outside.display());
+        let plain_out_uri = outside.to_string_lossy();
+        for (name, target_uri) in [
+            ("dbg.rzdb", "dbg:///bin/sh"),
+            ("http.rzdb", "http://127.0.0.1/payload"),
+            ("file_out.rzdb", file_out_uri.as_str()),
+            ("plain_out.rzdb", plain_out_uri.as_ref()),
+        ] {
+            let proj = allowed.join(name);
+            std::fs::write(
+                &proj,
+                format!("type=rizin rz-db project\n/core/file\nraw={target_uri}\n"),
+            )
+            .unwrap();
+            let err = confined
+                .validate_project_file_pre_open(&proj.to_string_lossy())
+                .unwrap_err();
+            assert!(
+                matches!(err, RizinError::NotPermitted(_)),
+                "{name} ({target_uri}): {err:?}"
+            );
+        }
+        // Even without --allowed-root, dbg:// in `.rzdb` requires --allow-debug
+        // and network schemes fail under --no-raw.
+        let dbg_proj = allowed.join("dbg.rzdb");
+        assert!(matches!(
+            locked.validate_project_file_pre_open(&dbg_proj.to_string_lossy()),
+            Err(RizinError::NotPermitted(_))
+        ));
+        let http_proj = allowed.join("http.rzdb");
+        assert!(matches!(
+            locked.validate_project_file_pre_open(&http_proj.to_string_lossy()),
+            Err(RizinError::NotPermitted(_))
+        ));
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2376,7 +2715,7 @@ mod tests {
             .open_with_options(
                 "malloc://16",
                 OpenOptions {
-                    analysis: AnalysisLevel::None,
+                    analysis: Some(AnalysisLevel::None),
                     project: Some("analysis.rzdb".into()),
                     overwrite: true,
                     ..Default::default()
@@ -2393,7 +2732,7 @@ mod tests {
             .open_with_options(
                 "malloc://16",
                 OpenOptions {
-                    analysis: AnalysisLevel::None,
+                    analysis: Some(AnalysisLevel::None),
                     overwrite: true,
                     ..Default::default()
                 },
@@ -2436,7 +2775,7 @@ mod tests {
             .open_with_options(
                 "malloc://64",
                 OpenOptions {
-                    analysis: AnalysisLevel::None,
+                    analysis: Some(AnalysisLevel::None),
                     upgrade_on_reuse: false,
                     ..Default::default()
                 },
@@ -2449,7 +2788,7 @@ mod tests {
             .open_with_options(
                 "malloc://64",
                 OpenOptions {
-                    analysis: AnalysisLevel::Basic,
+                    analysis: Some(AnalysisLevel::Basic),
                     upgrade_on_reuse: false,
                     reuse: true,
                     ..Default::default()
@@ -2466,7 +2805,7 @@ mod tests {
             .open_with_options(
                 "malloc://64",
                 OpenOptions {
-                    analysis: AnalysisLevel::Basic,
+                    analysis: Some(AnalysisLevel::Basic),
                     upgrade_on_reuse: true,
                     reuse: true,
                     ..Default::default()
@@ -2486,7 +2825,7 @@ mod tests {
             .open_with_options(
                 "malloc://64",
                 OpenOptions {
-                    analysis: AnalysisLevel::Basic,
+                    analysis: Some(AnalysisLevel::Basic),
                     project: Some(proj_str),
                     journal_path: Some(journal_str),
                     overwrite: true,

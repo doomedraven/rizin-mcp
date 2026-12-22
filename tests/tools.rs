@@ -784,11 +784,20 @@ async fn errors_say_what_went_wrong() {
             "{t:?}: {applied}"
         );
 
-        // A sigdb filter may contain `@` and other shell characters.
-        let r = s
-            .ok("flirt_apply_sigdb", json!({ "filter": "x86@64;px" }))
-            .await;
-        assert_eq!(r["matched_functions"], 0, "{t:?}: {r}");
+        // A sigdb filter may contain `@` and other shell characters. No
+        // signature file matches this one, which Rizin 0.10 reports naming
+        // the whole filter, unless the sigdb is empty.
+        match s
+            .call("flirt_apply_sigdb", json!({ "filter": "x86@64;px" }))
+            .await
+        {
+            Ok(r) => {
+                let r = r.structured_content.expect("structured content");
+                assert_eq!(r["matched_functions"], 0, "{t:?}: {r}");
+                assert_eq!(r["signature_files"], json!([]), "{t:?}: {r}");
+            }
+            Err(err) => assert!(err.message.contains("'x86@64;px'"), "{t:?}: {err:?}"),
+        }
 
         // A missing engine is skipped; one that fails is reported, not
         // retried with the next engine under a misleading "install" hint.
@@ -1200,13 +1209,23 @@ async fn optional_components_explain_themselves() {
             json!({ "path": target(), "analysis": "basic" }),
         )
         .await;
-        // Without a sigdb, the listing says how to get one.
+        // Without a sigdb, the listing and the apply tool say how to get one,
+        // though `Fa` fails there since Rizin 0.10.
         let list = s.ok("flirt_list", json!({})).await;
         if list["total"] == 0 {
             assert!(
                 list["hint"].as_str().unwrap().contains("install_sigdb"),
                 "{t:?}: {list}"
             );
+            for args in [json!({}), json!({ "filter": "zlib" })] {
+                let r = s.ok("flirt_apply_sigdb", args).await;
+                assert_eq!(r["matched_functions"], 0, "{t:?}: {r}");
+                assert_eq!(r["signature_files"], json!([]), "{t:?}: {r}");
+                assert!(
+                    r["hint"].as_str().unwrap().contains("install_sigdb"),
+                    "{t:?}: {r}"
+                );
+            }
         }
         let d = s.ok("decompilers", json!({})).await;
         assert_eq!(d["pseudo"], true);
@@ -1254,6 +1273,24 @@ async fn optional_components_explain_themselves() {
             applied["signature_files"][0], "elf/x86/64/fedora-zlib.sig",
             "{t:?}: {applied}"
         );
+        // No file matches this filter: since Rizin 0.10 an error naming it,
+        // before only nothing applied. Either way, no hint.
+        match s
+            .call("flirt_apply_sigdb", json!({ "filter": "x86@64;px" }))
+            .await
+        {
+            Err(err) => assert!(
+                err.message
+                    .contains("No signature file found in the sigdb for 'x86@64;px'"),
+                "{t:?}: {err:?}"
+            ),
+            Ok(r) => {
+                let r = r.structured_content.expect("structured content");
+                assert_eq!(r["matched_functions"], 0, "{t:?}: {r}");
+                assert_eq!(r["signature_files"], json!([]), "{t:?}: {r}");
+                assert!(r.get("hint").is_none(), "{t:?}: {r}");
+            }
+        }
     }
 }
 
@@ -1495,14 +1532,13 @@ async fn allowed_root_containment_and_concurrent_open() {
 }
 
 #[tokio::test]
-async fn multi_session_leases_and_project_reopen() {
-    let base = std::env::temp_dir().join(format!("rizin-mcp-multi-test-{}", std::process::id()));
+async fn multi_session_pool_and_routing() {
+    let base = std::env::temp_dir().join(format!("rizin-mcp-pool-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 
     let bin_a = base.join("bin_a.bin");
     let bin_b = base.join("bin_b.bin");
-    let proj_a = base.join("bin a.rzdb");
     std::fs::write(&bin_a, b"\x55\x48\x89\xe5\x90\x5d\xc3\x00AAAAAAAA").unwrap();
     std::fs::write(&bin_b, b"\x55\x48\x89\xe5\x90\x5d\xc3\x00BBBBBBBB").unwrap();
 
@@ -1513,78 +1549,48 @@ async fn multi_session_leases_and_project_reopen() {
         })
         .await;
 
-        // 1. Open bin_a with a bound project path and acquire a second refcounted lease via reuse.
         let o1 = s
             .ok(
                 "open_file",
                 json!({
                     "path": bin_a.to_string_lossy(),
-                    "project": proj_a.to_string_lossy(),
-                    "analysis": "none",
-                    "client_id": "agent-1"
+                    "analysis": "none"
                 }),
             )
             .await;
         let sid_a = o1["session_id"].as_str().unwrap().to_string();
-        let lease_1 = o1["lease_id"].as_str().unwrap().to_string();
-        assert_eq!(o1["lease_count"], 1, "{t:?}: {o1}");
-        assert_eq!(o1["reused"], false, "{t:?}: {o1}");
 
-        let o2 = s
-            .ok(
-                "open_file",
-                json!({
-                    "path": bin_a.to_string_lossy(),
-                    "project": proj_a.to_string_lossy(),
-                    "analysis": "none",
-                    "reuse": true,
-                    "client_id": "agent-2"
-                }),
-            )
-            .await;
-        let lease_2 = o2["lease_id"].as_str().unwrap().to_string();
-        assert_eq!(o2["session_id"], sid_a, "{t:?}: {o2}");
-        assert_eq!(o2["reused"], true, "{t:?}: {o2}");
-        assert_eq!(o2["lease_count"], 2, "{t:?}: {o2}");
-        assert_ne!(lease_1, lease_2);
-
-        // Annotate bin_a and save via bound project path (omitting explicit `path`).
         s.ok(
             "set_flag",
             json!({ "name": "mcp.multi_marker", "address": "0x0", "session_id": sid_a }),
         )
         .await;
-        let saved = s.ok("save_project", json!({ "session_id": sid_a })).await;
-        assert!(saved["bytes"].as_u64().unwrap() > 0, "{t:?}: {saved}");
-        assert!(proj_a.exists(), "{t:?}");
 
-        // Closing without lease_id when 2 leases exist is rejected unless force=true.
-        let err = s
-            .call("close_file", json!({ "session_id": sid_a }))
-            .await
-            .expect_err("multi-lease close without lease_id");
-        assert_eq!(err.code.0, -32602, "{t:?}: {err:?}");
+        // Guarded tools, export_annotations, and analyze(none) reject unknown session_id.
+        for (tool, args) in [
+            (
+                "set_flag",
+                json!({ "name": "mcp.bad", "address": "0x0", "session_id": "s999" }),
+            ),
+            ("export_annotations", json!({ "session_id": "s999" })),
+            ("analyze", json!({ "level": "none", "session_id": "s999" })),
+        ] {
+            let err = s.call(tool, args).await.expect_err(tool);
+            assert!(
+                err.message.contains("unknown session_id"),
+                "{t:?} {tool}: {}",
+                err.message
+            );
+        }
 
-        // Releasing lease_1 keeps the session warm with remaining_leases == 1.
-        let c1 = s
-            .ok(
-                "close_file",
-                json!({ "session_id": sid_a, "lease_id": lease_1 }),
-            )
-            .await;
-        assert_eq!(c1["closed"], false, "{t:?}: {c1}");
-        assert_eq!(c1["remaining_leases"], 1, "{t:?}: {c1}");
-
-        // 2. Concurrent second session behavior differs by backend:
-        //    Pipe opens a second isolated session; Api enforces its single-core limit.
+        // Opening a second concurrent session works on Pipe and is rejected on Api.
         let second = s
             .call(
                 "open_file",
                 json!({
                     "path": bin_b.to_string_lossy(),
                     "analysis": "none",
-                    "new_session": true,
-                    "client_id": "agent-b"
+                    "new_session": true
                 }),
             )
             .await;
@@ -1605,6 +1611,7 @@ async fn multi_session_leases_and_project_reopen() {
 
                 let listed = s.ok("list_sessions", json!({})).await;
                 assert_eq!(listed["total"], 2, "{listed}");
+                assert_eq!(listed["max_sessions"], 2, "{listed}");
 
                 // Targeting each session_id returns that session's distinct bytes + resources.
                 let (bytes_a, bytes_b) = tokio::join!(
@@ -1644,6 +1651,22 @@ async fn multi_session_leases_and_project_reopen() {
                 };
                 assert!(text.contains("bin_b.bin"), "{text}");
 
+                // Per-session export_annotations stays isolated across concurrent sessions.
+                let ann_a = s
+                    .ok("export_annotations", json!({ "session_id": sid_a }))
+                    .await;
+                let ann_b = s
+                    .ok("export_annotations", json!({ "session_id": sid_b }))
+                    .await;
+                assert!(
+                    ann_a["script"]
+                        .as_str()
+                        .unwrap()
+                        .contains("mcp.multi_marker"),
+                    "{ann_a}"
+                );
+                assert_eq!(ann_b["commands"], 0, "{ann_b}");
+
                 // max_sessions == 2 blocks a 3rd concurrent session.
                 let err = s
                     .call(
@@ -1658,34 +1681,91 @@ async fn multi_session_leases_and_project_reopen() {
                     err.message
                 );
 
-                // Close session B.
-                let cb = s
-                    .ok("close_file", json!({ "session_id": sid_b, "force": true }))
-                    .await;
+                let cb = s.ok("close_file", json!({ "session_id": sid_b })).await;
                 assert_eq!(cb["closed"], true, "{cb}");
             }
         }
 
-        // 3. Close last lease on bin_a with save=true, then reopen the saved `.rzdb` project.
-        let c2 = s
-            .ok(
-                "close_file",
-                json!({ "session_id": sid_a, "lease_id": lease_2, "save": true }),
-            )
-            .await;
-        assert_eq!(c2["closed"], true, "{t:?}: {c2}");
-        assert_eq!(c2["saved_project"], proj_a.to_string_lossy().as_ref());
+        let ca = s.ok("close_file", json!({ "session_id": sid_a })).await;
+        assert_eq!(ca["closed"], true, "{t:?}: {ca}");
+    }
 
-        // Reopen via `project` and confirm the saved flag persisted.
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn project_reopen_and_binding() {
+    let base = std::env::temp_dir().join(format!("rizin-mcp-proj-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let bin_a = base.join("bin_a.bin");
+    let proj_a = base.join("bin a.rzdb");
+    std::fs::write(&bin_a, b"\x55\x48\x89\xe5\x90\x5d\xc3\x00AAAAAAAA").unwrap();
+
+    for t in transports() {
+        let _ = std::fs::remove_file(&proj_a);
+        let s = Session::start(t, |c| {
+            c.allow_write = true;
+        })
+        .await;
+
+        // close_file(save=true) without a bound project is rejected.
         s.ok(
             "open_file",
-            json!({
-                "path": bin_a.to_string_lossy(),
-                "project": proj_a.to_string_lossy()
-            }),
+            json!({ "path": bin_a.to_string_lossy(), "analysis": "none" }),
         )
         .await;
-        let seek = s.ok("seek", json!({ "address": "mcp.multi_marker" })).await;
+        let err = s
+            .call("close_file", json!({ "save": true }))
+            .await
+            .expect_err("close save=true without bound project");
+        assert_eq!(err.code.0, -32602, "{t:?}: {err:?}");
+
+        // Open with a bound project path, annotate, save omitting `path`, and close with save=true.
+        let o1 = s
+            .ok(
+                "open_file",
+                json!({
+                    "path": bin_a.to_string_lossy(),
+                    "project": proj_a.to_string_lossy(),
+                    "analysis": "none"
+                }),
+            )
+            .await;
+        let sid_a = o1["session_id"].as_str().unwrap().to_string();
+
+        s.ok(
+            "set_flag",
+            json!({ "name": "mcp.proj_marker", "address": "0x0", "session_id": sid_a }),
+        )
+        .await;
+        let saved = s.ok("save_project", json!({ "session_id": sid_a })).await;
+        assert!(saved["bytes"].as_u64().unwrap() > 0, "{t:?}: {saved}");
+        assert!(proj_a.exists(), "{t:?}");
+
+        let c = s
+            .ok("close_file", json!({ "session_id": sid_a, "save": true }))
+            .await;
+        assert_eq!(c["closed"], true, "{t:?}: {c}");
+        assert_eq!(c["saved_project"], proj_a.to_string_lossy().as_ref());
+
+        // Reopen via `path: "-"` + `project` and confirm the saved flag persisted
+        // and the session reports the project's underlying file.
+        let reopened = s
+            .ok(
+                "open_file",
+                json!({
+                    "path": "-",
+                    "project": proj_a.to_string_lossy()
+                }),
+            )
+            .await;
+        assert!(
+            reopened["file"].as_str().unwrap().ends_with("bin_a.bin"),
+            "{t:?}: {reopened}"
+        );
+        let seek = s.ok("seek", json!({ "address": "mcp.proj_marker" })).await;
         assert_eq!(seek["offset"], "0x0", "{t:?}: {seek}");
 
         // Non-`.rzdb` `project` path is rejected by `open_file`.
@@ -1701,6 +1781,145 @@ async fn multi_session_leases_and_project_reopen() {
             .expect_err("non-.rzdb open_file project");
         assert_eq!(err.code.0, -32602, "{t:?}: {err:?}");
         assert!(err.message.contains(".rzdb"), "{t:?}: {}", err.message);
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn session_leases_and_reuse() {
+    let base = std::env::temp_dir().join(format!("rizin-mcp-lease-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let bin_a = base.join("bin_a.bin");
+    let bin_b = base.join("bin_b.bin");
+    let proj_a = base.join("bin_a.rzdb");
+    let proj_a2 = base.join("bin_a_v2.rzdb");
+    std::fs::write(&bin_a, b"\x55\x48\x89\xe5\x90\x5d\xc3\x00AAAAAAAA").unwrap();
+    std::fs::write(&bin_b, b"\x55\x48\x89\xe5\x90\x5d\xc3\x00BBBBBBBB").unwrap();
+
+    for t in transports() {
+        let _ = std::fs::remove_file(&proj_a);
+        let _ = std::fs::remove_file(&proj_a2);
+        let s = Session::start(t, |c| {
+            c.allow_write = true;
+            c.max_sessions = 2;
+        })
+        .await;
+
+        let o1 = s
+            .ok(
+                "open_file",
+                json!({
+                    "path": bin_a.to_string_lossy(),
+                    "project": proj_a.to_string_lossy(),
+                    "analysis": "none",
+                    "client_id": "agent-1"
+                }),
+            )
+            .await;
+        let sid_a = o1["session_id"].as_str().unwrap().to_string();
+        let lease_1 = o1["lease_id"].as_str().unwrap().to_string();
+        assert_eq!(o1["lease_count"], 1, "{t:?}: {o1}");
+        assert_eq!(o1["reused"], false, "{t:?}: {o1}");
+
+        // Acquire a second refcounted lease via reuse=true.
+        let o2 = s
+            .ok(
+                "open_file",
+                json!({
+                    "path": bin_a.to_string_lossy(),
+                    "project": proj_a.to_string_lossy(),
+                    "analysis": "none",
+                    "reuse": true,
+                    "client_id": "agent-2"
+                }),
+            )
+            .await;
+        let lease_2 = o2["lease_id"].as_str().unwrap().to_string();
+        assert_eq!(o2["session_id"], sid_a, "{t:?}: {o2}");
+        assert_eq!(o2["reused"], true, "{t:?}: {o2}");
+        assert_eq!(o2["lease_count"], 2, "{t:?}: {o2}");
+        assert_ne!(lease_1, lease_2);
+
+        // Closing without lease_id when 2 leases exist is rejected unless force=true.
+        let err = s
+            .call("close_file", json!({ "session_id": sid_a }))
+            .await
+            .expect_err("multi-lease close without lease_id");
+        assert_eq!(err.code.0, -32602, "{t:?}: {err:?}");
+
+        // Replacing a multi-lease active session via default open_file is rejected.
+        let err = s
+            .call(
+                "open_file",
+                json!({ "path": bin_b.to_string_lossy(), "analysis": "none" }),
+            )
+            .await
+            .expect_err("replacing multi-lease active session");
+        assert_eq!(err.code.0, -32602, "{t:?}: {err:?}");
+        assert!(
+            err.message.contains("active leases"),
+            "{t:?}: {}",
+            err.message
+        );
+
+        // Unknown lease_id is rejected before tearing down the session.
+        let err = s
+            .call(
+                "close_file",
+                json!({ "session_id": sid_a, "lease_id": "l999999" }),
+            )
+            .await
+            .expect_err("unknown lease_id");
+        assert_eq!(err.code.0, -32602, "{t:?}: {err:?}");
+
+        // Releasing lease_1 keeps the session warm with remaining_leases == 1.
+        let c1 = s
+            .ok(
+                "close_file",
+                json!({ "session_id": sid_a, "lease_id": lease_1 }),
+            )
+            .await;
+        assert_eq!(c1["closed"], false, "{t:?}: {c1}");
+        assert_eq!(c1["remaining_leases"], 1, "{t:?}: {c1}");
+
+        // Binding a new project via save_project updates the reuse key.
+        s.ok(
+            "save_project",
+            json!({ "session_id": sid_a, "path": proj_a2.to_string_lossy() }),
+        )
+        .await;
+        let reused_after_save = s
+            .ok(
+                "open_file",
+                json!({
+                    "path": bin_a.to_string_lossy(),
+                    "project": proj_a2.to_string_lossy(),
+                    "reuse": true
+                }),
+            )
+            .await;
+        assert_eq!(
+            reused_after_save["reused"], true,
+            "{t:?}: {reused_after_save}"
+        );
+        assert_eq!(
+            reused_after_save["session_id"], sid_a,
+            "{t:?}: {reused_after_save}"
+        );
+        assert_eq!(
+            reused_after_save["lease_count"], 2,
+            "{t:?}: {reused_after_save}"
+        );
+
+        // force=true tears down even when multiple leases remain.
+        let cf = s
+            .ok("close_file", json!({ "session_id": sid_a, "force": true }))
+            .await;
+        assert_eq!(cf["closed"], true, "{t:?}: {cf}");
+        assert_eq!(cf["remaining_leases"], 0, "{t:?}: {cf}");
     }
 
     let _ = std::fs::remove_dir_all(&base);

@@ -83,7 +83,11 @@ const SIGDB_HINT: &str = "The sigdb is empty: Rizin installs it only when built 
 /// Human-readable usage instructions advertised to clients.
 const INSTRUCTIONS: &str = "\
 Drive the Rizin reverse-engineering framework. Start by calling `open_file` with \
-a path (analysis defaults to `basic`/`aa`; use `analyze` for deeper passes). Then \
+a path (analysis defaults to `basic`/`aa`; pass `project` to load/bind a `.rzdb` \
+project, `new_session: true` for concurrent sessions on the `pipe` backend, or \
+`reuse: true` to attach a refcounted lease; use `list_sessions` and optional \
+`session_id` on any tool or `?session_id=` on resources to target a specific session, \
+and `analyze` for deeper passes). Then \
 explore with `list_functions`, `function_summary` (a function at a glance), \
 `disassemble_function`, `decompile`, `binary_info`, \
 `headers`, `list_strings`, `imports`/`exports`/`symbols`, `xrefs_to`/`xrefs_from`, \
@@ -370,7 +374,7 @@ impl RizinServer {
             )
             .to_error_data());
         }
-        let state = self.manager.state().await;
+        let state = self.manager.state_for(None).await.mcp()?;
         if !state.open {
             return Err(RizinError::NoFileOpen.to_error_data());
         }
@@ -392,7 +396,7 @@ impl RizinServer {
             )
             .to_error_data());
         }
-        if !self.manager.state().await.open {
+        if !self.manager.state_for(None).await.mcp()?.open {
             return Err(RizinError::NoFileOpen.to_error_data());
         }
         Ok(())
@@ -455,21 +459,7 @@ impl RizinServer {
     /// Rizin 0.10. A successful command is recorded for `export_annotations`.
     async fn cmd_strict(&self, cmd: &str) -> Result<String, ErrorData> {
         let out = self.manager.exec(cmd).await.mcp()?;
-        let out = crate::backend::check(cmd, out).mcp()?;
-        let errors: Vec<&str> = out
-            .messages
-            .iter()
-            .map(String::as_str)
-            .filter(|m| m.starts_with("ERROR"))
-            .collect();
-        if !errors.is_empty() {
-            return Err(RizinError::CommandFailed {
-                cmd: cmd.to_string(),
-                status: CmdStatus::Error,
-                detail: errors.join("\n"),
-            }
-            .to_error_data());
-        }
+        let out = crate::backend::check_strict(cmd, out).mcp()?;
         self.manager.record(cmd.to_string()).await;
         Ok(out.output)
     }
@@ -655,7 +645,7 @@ impl RizinServer {
             )
             .to_error_data());
         }
-        if !self.manager.state().await.open {
+        if !self.manager.state_for(None).await.mcp()?.open {
             return Err(RizinError::NoFileOpen.to_error_data());
         }
         Ok(())
@@ -1011,17 +1001,7 @@ impl RizinServer {
         Parameters(p): Parameters<OpenFileParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let overwrite = p.overwrite.unwrap_or(false);
-        let existing_project = !overwrite
-            && p.project
-                .as_deref()
-                .is_some_and(|proj| std::path::Path::new(proj).is_file());
-        let has_raw_arch = p.arch.as_deref().is_some_and(|a| !a.trim().is_empty());
         let upgrade_on_reuse = p.analysis.is_some();
-        let analysis = p.analysis.unwrap_or(if existing_project || has_raw_arch {
-            AnalysisLevel::None
-        } else {
-            AnalysisLevel::Basic
-        });
         let base_addr = match p.base_addr.as_deref() {
             Some(raw) if !raw.trim().is_empty() => {
                 Some(parse_address_u64(raw).ok_or_else(|| {
@@ -1040,7 +1020,7 @@ impl RizinServer {
             .open_with_options(
                 &p.path,
                 OpenOptions {
-                    analysis,
+                    analysis: p.analysis,
                     upgrade_on_reuse,
                     write: p.write.unwrap_or(false),
                     project: p.project,
@@ -1124,7 +1104,7 @@ impl RizinServer {
                 &bytes,
                 name,
                 OpenOptions {
-                    analysis,
+                    analysis: Some(analysis),
                     write: p.write.unwrap_or(false),
                     new_session: p.new_session.unwrap_or(false),
                     client_id: p.client_id,
@@ -1149,10 +1129,7 @@ impl RizinServer {
     async fn list_sessions(&self) -> Result<CallToolResult, ErrorData> {
         let items = self.manager.list_sessions().await;
         let active = self.manager.active_session_id().await;
-        let max_sessions = match self.manager.config().transport {
-            Transport::Api => 1,
-            Transport::Pipe => self.manager.config().max_sessions.max(1),
-        };
+        let max_sessions = self.manager.effective_max_sessions();
         Ok(self.json_result(json!({
             "items": items,
             "total": items.len(),
@@ -1205,11 +1182,14 @@ impl RizinServer {
             .state_for(p.session_id.as_deref())
             .await
             .mcp()?;
-        let info = self
-            .manager
-            .cmdj_in(p.session_id.as_deref(), "ij")
-            .await
-            .unwrap_or(Value::Null);
+        let info = if state.open {
+            self.manager
+                .cmdj_in(state.session_id.as_deref(), "ij")
+                .await
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
         Ok(self.json_result(json!({ "session": state, "info": info })))
     }
 
@@ -1441,6 +1421,8 @@ impl RizinServer {
         if let Some(cmd) = level.command() {
             self.manager.cmd(cmd).await.mcp()?;
             self.manager.bump_mutation_rev().await;
+        } else if !self.manager.state_for(None).await.mcp()?.open {
+            return Err(RizinError::NoFileOpen.to_error_data());
         }
         let functions = self
             .manager
@@ -4314,7 +4296,7 @@ impl RizinServer {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn export_annotations(&self) -> Result<CallToolResult, ErrorData> {
-        let (file, commands) = self.manager.journal().await;
+        let (file, commands) = self.manager.journal().await.mcp()?;
         let mut script = format!(
             "# rizin-mcp changes for {}\n",
             file.as_deref().unwrap_or("(no file)")
@@ -4352,11 +4334,25 @@ impl RizinServer {
             )
             .to_error_data());
         }
+        // Snapshot the target session once so lookup, `Ps`, and binding cannot
+        // drift across concurrent `open_file`/`close_file` calls.
+        let target_sid = match p
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sid) => Some(sid.to_string()),
+            None => self.manager.active_session_id().await,
+        };
+        let Some(sid) = target_sid else {
+            return Err(RizinError::NoFileOpen.to_error_data());
+        };
         let target_path = match p.path {
             Some(path) if !path.trim().is_empty() => path,
             _ => self
                 .manager
-                .project_path_for(p.session_id.as_deref())
+                .project_path_for(Some(&sid))
                 .await
                 .mcp()?
                 .ok_or_else(|| {
@@ -4369,12 +4365,9 @@ impl RizinServer {
         };
         let path = self.check_file_arg(&target_path)?;
         validate_project_extension(&target_path).mcp()?;
-        let out = self
-            .manager
-            .exec_in(p.session_id.as_deref(), &format!("Ps {path}"))
-            .await
-            .mcp()?;
-        crate::backend::check(&format!("Ps {path}"), out).mcp()?;
+        let cmd = format!("Ps {path}");
+        let out = self.manager.exec_in(Some(&sid), &cmd).await.mcp()?;
+        crate::backend::check_strict(&cmd, out).mcp()?;
         let bytes = std::fs::metadata(&target_path)
             .map(|m| m.len())
             .map_err(|e| {
@@ -4382,7 +4375,7 @@ impl RizinServer {
                     .to_error_data()
             })?;
         self.manager
-            .set_project_path(p.session_id.as_deref(), target_path.clone())
+            .set_project_path(Some(&sid), target_path.clone())
             .await
             .mcp()?;
         Ok(self.json_result(json!({ "path": target_path, "bytes": bytes })))
@@ -4704,7 +4697,15 @@ impl RizinServer {
             None => "Fa".to_string(),
         };
         let before = self.flirt_flag_count().await?;
-        let out = self.manager.cmd(&cmd).await.mcp()?;
+        let out = self.manager.exec(&cmd).await.mcp()?;
+        // Since Rizin 0.10, `Fa` fails when it finds no signature file to
+        // apply; an empty sigdb still gives the result that says how to get one.
+        if out.status.is_failure() && self.sigdb_is_empty().await {
+            let empty =
+                json!({ "matched_functions": 0, "signature_files": [], "hint": SIGDB_HINT });
+            return Ok(self.json_result(empty));
+        }
+        let out = crate::backend::check(&cmd, out).mcp()?.output;
         self.manager.bump_mutation_rev().await;
         let applied = self.flirt_flag_count().await?.saturating_sub(before);
         let files: Vec<&str> = out
@@ -4819,7 +4820,7 @@ impl RizinServer {
             )
             .to_error_data());
         }
-        if !self.manager.state().await.open {
+        if !self.manager.state_for(None).await.mcp()?.open {
             return Err(RizinError::NoFileOpen.to_error_data());
         }
         let quoted = self.check_file_arg(&p.path)?;
@@ -5446,6 +5447,12 @@ impl ServerHandler for RizinServer {
             None
         };
 
+        let session_id = match session_id {
+            Some(sid) => Some(sid),
+            None if !keep_in_args => self.manager.active_session_id().await,
+            None => None,
+        };
+
         let mut per_call_timeout_secs: Option<u64> = None;
         let mut per_call_max_output: Option<usize> = None;
         if let Some(args) = request.arguments.as_mut() {
@@ -5554,7 +5561,7 @@ impl ServerHandler for RizinServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let uri = request.uri.as_str();
-        let (base_uri, session_id) = split_resource_uri(uri);
+        let (base_uri, session_id) = split_resource_uri(uri)?;
         if let Some((_, _, doc)) = DOCS_RESOURCES.iter().find(|(u, _, _)| *u == base_uri) {
             let (body, _) =
                 truncate_text((*doc).to_string(), self.manager.config().max_output_bytes);
@@ -5590,15 +5597,62 @@ impl ServerHandler for RizinServer {
 }
 
 /// Split an optional `?session_id=<id>` query parameter from a resource URI.
-fn split_resource_uri(uri: &str) -> (&str, Option<String>) {
+///
+/// Rejects fragments, unknown query parameters, duplicate `session_id`, and
+/// empty `session_id=` values so typos do not silently target the wrong
+/// session.
+fn split_resource_uri(uri: &str) -> Result<(&str, Option<String>), ErrorData> {
+    if uri.contains('#') {
+        return Err(RizinError::InvalidArgument {
+            arg: uri.to_string(),
+            reason: "resource URI must not contain a '#' fragment".into(),
+        }
+        .to_error_data());
+    }
     let Some((base, query)) = uri.split_once('?') else {
-        return (uri, None);
+        return Ok((uri, None));
     };
-    let sid = query.split('&').find_map(|pair| {
-        let (k, v) = pair.split_once('=')?;
-        (k == "session_id" && !v.trim().is_empty()).then(|| v.trim().to_string())
-    });
-    (base, sid)
+    if query.is_empty() {
+        return Err(RizinError::InvalidArgument {
+            arg: uri.to_string(),
+            reason: "empty query string; expected ?session_id=<id>".into(),
+        }
+        .to_error_data());
+    }
+    let mut sid: Option<String> = None;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            return Err(RizinError::InvalidArgument {
+                arg: pair.to_string(),
+                reason: "invalid query parameter; only session_id=<id> is supported".into(),
+            }
+            .to_error_data());
+        };
+        if k != "session_id" {
+            return Err(RizinError::InvalidArgument {
+                arg: k.to_string(),
+                reason: "unsupported resource query parameter; only 'session_id' is supported"
+                    .into(),
+            }
+            .to_error_data());
+        }
+        let v = v.trim();
+        if v.is_empty() {
+            return Err(RizinError::InvalidArgument {
+                arg: "session_id".into(),
+                reason: "session_id query parameter must not be empty".into(),
+            }
+            .to_error_data());
+        }
+        if sid.replace(v.to_string()).is_some() {
+            return Err(RizinError::InvalidArgument {
+                arg: "session_id".into(),
+                reason: "duplicate session_id query parameter".into(),
+            }
+            .to_error_data());
+        }
+    }
+    Ok((base, sid))
 }
 
 // ---------------------------------------------------------------------------
@@ -6033,15 +6087,28 @@ mod tests {
 
     #[test]
     fn split_resource_uri_parses_session_id() {
-        assert_eq!(split_resource_uri("rizin://info"), ("rizin://info", None));
         assert_eq!(
-            split_resource_uri("rizin://strings?session_id=s2"),
+            split_resource_uri("rizin://info").unwrap(),
+            ("rizin://info", None)
+        );
+        assert_eq!(
+            split_resource_uri("rizin://strings?session_id=s2").unwrap(),
             ("rizin://strings", Some("s2".into()))
         );
         assert_eq!(
-            split_resource_uri("rizin://disasm/main?foo=1&session_id=s7"),
+            split_resource_uri("rizin://disasm/main?session_id=s7").unwrap(),
             ("rizin://disasm/main", Some("s7".into()))
         );
+        for bad in [
+            "rizin://info?",
+            "rizin://info?session=s2",
+            "rizin://info?session_id=",
+            "rizin://info?session_id=s1&session_id=s2",
+            "rizin://info?session_id=s1#frag",
+            "rizin://info#frag",
+        ] {
+            assert!(split_resource_uri(bad).is_err(), "expected error for {bad}");
+        }
     }
 
     #[test]
