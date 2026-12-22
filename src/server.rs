@@ -18,7 +18,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use rmcp::{prompt, prompt_handler, prompt_router, tool, tool_handler, tool_router};
 use serde_json::{Value, json};
 
-use crate::config::{OutputFormat, ServerConfig, ToolProfile, Transport};
+use crate::config::{OutputFormat, ServerConfig, ToolProfile};
 use crate::error::{IntoMcp, RizinError};
 use crate::output::{Page, paginate, truncate_text};
 use crate::params::*;
