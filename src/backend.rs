@@ -12,16 +12,19 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::RizinError;
 use crate::pipe::RizinPipe;
+use crate::rpc::RizinRpc;
 use crate::status::CmdOutput;
 use crate::util::truncate;
 
-/// A live Rizin command channel: either in-process or over a pipe.
+/// A live Rizin command channel: in-process API, `-q0` pipe, or `--rpc`.
 pub enum Backend {
     /// In-process via Rizin's C library (requires the `api` feature).
     #[cfg(feature = "api")]
     Api(crate::rzcore::RizinCore),
-    /// Out-of-process via a spawned `rizin` and its pipe protocol.
+    /// Out-of-process via a spawned `rizin -q0` and its pipe protocol.
     Pipe(RizinPipe),
+    /// Out-of-process via a spawned `rizin --rpc` JSON-RPC 2.0 server.
+    Rpc(RizinRpc),
 }
 
 impl Backend {
@@ -41,6 +44,7 @@ impl Backend {
             #[cfg(feature = "api")]
             Backend::Api(c) => c.exec_cancellable(cmd, cancel).await,
             Backend::Pipe(p) => p.exec_cancellable(cmd, cancel).await,
+            Backend::Rpc(r) => r.exec_cancellable(cmd, cancel).await,
         }
     }
 
@@ -53,7 +57,8 @@ impl Backend {
         Ok(check(cmd, self.exec(cmd).await?)?.output)
     }
 
-    /// Run a JSON command and parse its output.
+    /// Run a JSON command and parse its output (uses native JSON-RPC `cmdj`
+    /// on `Backend::Rpc` to avoid double-parsing).
     ///
     /// # Errors
     /// [`RizinError::CommandFailed`] if Rizin reports a failure,
@@ -61,8 +66,71 @@ impl Backend {
     /// [`RizinError::Json`] if the output did not parse, in addition to any
     /// transport error.
     pub async fn cmdj(&self, cmd: &str) -> Result<Value, RizinError> {
-        let out = check(cmd, self.exec(cmd).await?)?;
-        parse_json(cmd, &out)
+        self.cmdj_cancellable(cmd, None).await
+    }
+
+    /// Run a JSON command with cooperative cancellation support.
+    pub async fn cmdj_cancellable(
+        &self,
+        cmd: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Value, RizinError> {
+        match self {
+            Backend::Rpc(r) => {
+                let res = r.cmdj_cancellable(cmd, cancel).await?;
+                let out = check(cmd, res.cmd_output)?;
+                if let Some(val) = res.data {
+                    return Ok(val);
+                }
+                parse_json(cmd, &out)
+            }
+            _ => {
+                let out = check(cmd, self.exec_cancellable(cmd, cancel).await?)?;
+                parse_json(cmd, &out)
+            }
+        }
+    }
+
+    /// Execute multiple commands in order; uses native JSON-RPC `batch` in a
+    /// single RTT on `Backend::Rpc` when supported.
+    pub async fn exec_batch(
+        &self,
+        cmds: &[String],
+        stop_on_error: bool,
+    ) -> Result<Vec<CmdOutput>, RizinError> {
+        match self {
+            Backend::Rpc(r) => r.exec_batch(cmds, stop_on_error).await,
+            _ => {
+                let mut out = Vec::with_capacity(cmds.len());
+                for cmd in cmds {
+                    let res = self.exec(cmd).await?;
+                    let failed = res.status.is_failure();
+                    out.push(res);
+                    if stop_on_error && failed {
+                        break;
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Read raw bytes via native `io.read` when supported by the backend (`Rpc`).
+    /// Returns `None` when the backend does not support native binary I/O.
+    pub async fn io_read(&self, addr: u64, size: usize) -> Option<Result<Vec<u8>, RizinError>> {
+        match self {
+            Backend::Rpc(r) if r.capabilities().io_read => Some(r.io_read(addr, size).await),
+            _ => None,
+        }
+    }
+
+    /// Write raw bytes via native `io.write` when supported by the backend (`Rpc`).
+    /// Returns `None` when the backend does not support native binary I/O.
+    pub async fn io_write(&self, addr: u64, data: &[u8]) -> Option<Result<(), RizinError>> {
+        match self {
+            Backend::Rpc(r) if r.capabilities().io_write => Some(r.io_write(addr, data).await),
+            _ => None,
+        }
     }
 
     /// Whether the underlying session is still usable.
@@ -71,6 +139,7 @@ impl Backend {
             #[cfg(feature = "api")]
             Backend::Api(c) => c.is_alive(),
             Backend::Pipe(p) => p.is_alive(),
+            Backend::Rpc(r) => r.is_alive(),
         }
     }
 }

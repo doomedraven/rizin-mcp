@@ -3337,24 +3337,44 @@ impl RizinServer {
         Parameters(p): Parameters<ReadBytesParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let count = clamp_count(p.count, 64, self.manager.config().max_bytes);
-        let suffix = at_suffix(&p.at).mcp()?;
-        let hex = self
-            .manager
-            .cmd(&format!("p8 {count}{suffix}"))
-            .await
-            .mcp()?;
-        let bytes = parse_hex_bytes(hex.trim()).mcp()?;
         let encoding = p.encoding.as_deref().unwrap_or("hex").to_lowercase();
+        if !matches!(encoding.as_str(), "hex" | "base64") {
+            return Err(RizinError::InvalidArgument {
+                arg: encoding,
+                reason: "encoding must be 'hex' or 'base64'".into(),
+            }
+            .to_error_data());
+        }
+        let numeric_addr = p.at.as_deref().and_then(|s| {
+            let t = s.trim();
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                t.parse::<u64>().ok()
+            }
+        });
+        let bytes = if let Some(addr) = numeric_addr
+            && (count as usize) <= crate::rpc::RPC_MAX_IO_BYTES
+            && let Some(raw) = self
+                .manager
+                .try_io_read(None, addr, count as usize)
+                .await
+                .mcp()?
+        {
+            raw
+        } else {
+            let suffix = at_suffix(&p.at).mcp()?;
+            let hex = self
+                .manager
+                .cmd(&format!("p8 {count}{suffix}"))
+                .await
+                .mcp()?;
+            parse_hex_bytes(hex.trim()).mcp()?
+        };
         let data = match encoding.as_str() {
             "hex" => to_hex(&bytes),
             "base64" => BASE64.encode(&bytes),
-            other => {
-                return Err(RizinError::InvalidArgument {
-                    arg: other.to_string(),
-                    reason: "encoding must be 'hex' or 'base64'".into(),
-                }
-                .to_error_data());
-            }
+            _ => unreachable!(),
         };
         Ok(self.json_result(json!({
             "length": bytes.len(),

@@ -91,10 +91,13 @@ pub enum Transport {
     /// This is the default when compiled in.
     #[cfg_attr(feature = "api", default)]
     Api,
-    /// Out-of-process via a spawned `rizin` and its pipe protocol. The default
-    /// when the `api` feature is disabled.
+    /// Out-of-process via a spawned `rizin` and its `-q0` pipe protocol. The
+    /// default when the `api` feature is disabled.
     #[cfg_attr(not(feature = "api"), default)]
     Pipe,
+    /// Out-of-process via a spawned `rizin --rpc` using LSP `Content-Length`
+    /// framed JSON-RPC 2.0 on isolated stdio.
+    Rpc,
 }
 
 /// Configuration controlling how the server talks to Rizin and which
@@ -176,6 +179,11 @@ pub struct ServerConfig {
     /// `Transport::Pipe` with `new_session: true` instead of failing with
     /// `NotPermitted`. Useful for long-lived shared Streamable HTTP daemons.
     pub evict_lru: bool,
+    /// Pass `--no-shell` to `rizin --rpc` (blocks `!`, `!!`, `|`, `>`, `#!`,
+    /// and debugging at the Rizin C engine level with a one-way `cfg.shell`
+    /// latch, verified via the `ping` handshake). Only applies to
+    /// `Transport::Rpc` on Rizin builds supporting `--no-shell`.
+    pub no_shell: bool,
     /// Redact suspected LLM prompt-injection bait and cap oversized string
     /// values in text/JSON tool responses (`list_strings`, `exports`,
     /// `decompile`, `disassemble`, `sql_query`, string `search_memory`, and raw
@@ -210,6 +218,7 @@ impl Default for ServerConfig {
             disabled_tools: Vec::new(),
             guard_raw: false,
             evict_lru: false,
+            no_shell: false,
             sanitize_prompt_bait: false,
         }
     }

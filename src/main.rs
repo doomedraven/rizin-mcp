@@ -25,14 +25,20 @@ struct Cli {
     /// Optional binary/file (or Rizin URI) to open at startup.
     file: Option<String>,
 
-    /// Backend to use: `api` (in-process, fast) or `pipe` (spawns `rizin`).
-    /// Defaults to `api` when compiled in, otherwise `pipe`.
+    /// Backend to use: `api` (in-process, fast), `pipe` (`rizin -q0`), or `rpc`
+    /// (`rizin --rpc` JSON-RPC 2.0). Defaults to `api` when compiled in,
+    /// otherwise `pipe`.
     #[arg(long, value_enum)]
     transport: Option<TransportArg>,
 
-    /// Path or name of the `rizin` executable (pipe backend only).
+    /// Path or name of the `rizin` executable (`pipe` and `rpc` backends only).
     #[arg(long, default_value = "rizin")]
     rizin: String,
+
+    /// Pass `--no-shell` to `rizin --rpc` to disable shell escapes (`!`, `!!`,
+    /// `|`, `>`, `#!`) and debugging at the Rizin engine level (`rpc` backend).
+    #[arg(long)]
+    no_shell: bool,
 
     /// Analysis level applied to the startup file.
     #[arg(long, value_enum, default_value_t = AnalysisArg::Basic)]
@@ -239,8 +245,10 @@ impl From<ToolProfileArg> for ToolProfile {
 enum TransportArg {
     /// In-process via Rizin's C library (requires the `api` feature).
     Api,
-    /// Out-of-process via a spawned `rizin` process.
+    /// Out-of-process via a spawned `rizin -q0` process.
     Pipe,
+    /// Out-of-process via a spawned `rizin --rpc` JSON-RPC 2.0 server.
+    Rpc,
 }
 
 impl From<TransportArg> for Transport {
@@ -248,6 +256,7 @@ impl From<TransportArg> for Transport {
         match t {
             TransportArg::Api => Transport::Api,
             TransportArg::Pipe => Transport::Pipe,
+            TransportArg::Rpc => Transport::Rpc,
         }
     }
 }
@@ -318,6 +327,7 @@ async fn main() -> anyhow::Result<()> {
         disabled_tools: cli.disabled_tools.clone(),
         guard_raw: cli.guard_raw,
         evict_lru: cli.evict_lru,
+        no_shell: cli.no_shell,
         sanitize_prompt_bait: cli.sanitize_prompt_bait,
         ..Default::default()
     };

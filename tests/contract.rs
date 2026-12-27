@@ -58,11 +58,11 @@ impl std::ops::Deref for Opened {
 fn transports() -> Vec<Transport> {
     #[cfg(feature = "api")]
     {
-        vec![Transport::Api, Transport::Pipe]
+        vec![Transport::Api, Transport::Pipe, Transport::Rpc]
     }
     #[cfg(not(feature = "api"))]
     {
-        vec![Transport::Pipe]
+        vec![Transport::Pipe, Transport::Rpc]
     }
 }
 
@@ -88,6 +88,11 @@ async fn open(transport: Transport, target: &str, level: AnalysisLevel) -> Optio
 }
 
 fn target() -> String {
+    if let Ok(p) = std::env::var("RIZIN_MCP_TEST_TARGET")
+        && !p.is_empty()
+    {
+        return p;
+    }
     // GNU `ls` first: from Ubuntu 25.10 on, `ls` is the multicall binary of
     // uutils, a Rust program of 11.8 MB whose `main` only dispatches, and the
     // GNU one, from the required package gnu-coreutils, is `gnuls`.

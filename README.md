@@ -21,15 +21,16 @@ command status needs Rizin 0.10 (see *Errors*). Changes are listed in
 
 ## Backends
 
-The server can talk to Rizin two ways, selected with `--transport`:
+The server can talk to Rizin three ways, selected with `--transport`:
 
-| | `api` (default) | `pipe` |
-|---|---|---|
-| How | Links Rizin's C libraries (`librz_core` …) and runs commands against an in-process `RzCore` | Spawns `rizin -q0` and talks over stdin/stdout |
-| Speed | Fast — no process spawn, no IPC | Slower |
-| Build needs | Rizin **dev libraries** (via `pkg-config`) | nothing Rizin at build time |
-| Run needs | nothing external | a `rizin` **binary** |
-| Hard-cancel a stuck command | No (in-process C call can't be force-killed) | Yes (the process is killed on timeout) |
+| | `api` (default) | `pipe` | `rpc` |
+|---|---|---|---|
+| How | Links Rizin's C libraries (`librz_core` …) and runs commands against an in-process `RzCore` | Spawns `rizin -q0` and talks over stdin/stdout | Spawns `rizin --rpc` and talks LSP-framed JSON-RPC 2.0 over an isolated stdout fd |
+| Speed | Fast — no process spawn, no IPC | 2 RTTs per command (`_sj` status poll) | 1 RTT per command (status, diagnostics, suggestions, `cmdj`, `batch`, binary `io.read`/`io.write`) |
+| Build needs | Rizin **dev libraries** (via `pkg-config`) | nothing Rizin at build time | nothing Rizin at build time |
+| Run needs | nothing external | a `rizin` **binary** | a `rizin` **binary** with `--rpc` |
+| Cancel / timeout | No hard-cancel (global lock) | `SIGINT` then `SIGKILL` (kills session on timeout) | Cooperative `cmd.timeout` / `SIGINT` keeps session alive; `SIGKILL` fallback |
+| Concurrent sessions | Single active session | Yes (`--max-sessions`, `--evict-lru`) | Yes (`--max-sessions`, `--evict-lru`) |
 
 Both run the exact same Rizin commands and return identical JSON. Plain-text
 disassembly through the raw `command` tool can differ in one respect: Rizin
@@ -383,8 +384,9 @@ Then ask the assistant to open a binary and explore it. To allow patching, add
 rizin-mcp [FILE] [OPTIONS]
 
   FILE                        Optional binary/file (or Rizin URI) to open at startup
-  --transport <BACKEND>       api | pipe (default: api when compiled in, else pipe)
-  --rizin <PATH>              Path/name of the rizin executable (pipe backend only)
+  --transport <BACKEND>       api | pipe | rpc (default: api when compiled in, else pipe)
+  --rizin <PATH>              Path/name of the rizin executable (pipe/rpc backends)
+  --no-shell                  Pass `--no-shell` to `rizin --rpc` and verify `ping.shell_enabled == false`
   --analysis <LEVEL>          none | basic | full | experimental (default: basic)
   --allow-write               Permit write mode and the write_* tools
   --allow-debug               Permit the debug_* tools (executes the target!)

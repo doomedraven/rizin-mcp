@@ -19,6 +19,7 @@ use crate::backend::{Backend, check, check_strict, parse_json};
 use crate::config::{ServerConfig, Transport};
 use crate::error::RizinError;
 use crate::pipe::RizinPipe;
+use crate::rpc::RizinRpc;
 #[cfg(feature = "api")]
 use crate::rzcore::RizinCore;
 use crate::status::{CmdOutput, CmdStatus};
@@ -602,7 +603,7 @@ impl SessionManager {
     pub fn effective_max_sessions(&self) -> usize {
         match self.config.transport {
             Transport::Api => 1,
-            Transport::Pipe => self.config.max_sessions.max(1),
+            Transport::Pipe | Transport::Rpc => self.config.max_sessions.max(1),
         }
     }
 
@@ -1186,7 +1187,9 @@ impl SessionManager {
 
         let mut evicted_session_id: Option<String> = None;
         if resulting_count > self.effective_max_sessions() {
-            if self.config.transport == Transport::Pipe && self.config.evict_lru {
+            if matches!(self.config.transport, Transport::Pipe | Transport::Rpc)
+                && self.config.evict_lru
+            {
                 let victim_id = {
                     let pool = self.pool.read().await;
                     pool.sessions
@@ -1223,9 +1226,9 @@ impl SessionManager {
                 return Err(RizinError::NotPermitted(
                     match self.config.transport {
                         Transport::Api => {
-                            "multiple concurrent sessions require --transport pipe (the in-process api backend supports one live core at a time)".into()
+                            "multiple concurrent sessions require --transport rpc or --transport pipe (the in-process api backend supports one live core at a time)".into()
                         }
-                        Transport::Pipe => format!(
+                        Transport::Pipe | Transport::Rpc => format!(
                             "maximum concurrent sessions ({}) reached; close an existing session, raise --max-sessions, or pass --evict-lru",
                             self.effective_max_sessions()
                         ),
@@ -1515,8 +1518,16 @@ impl SessionManager {
     /// tolerates individual missing-key errors on older Rizin releases, while
     /// propagating transport failures and missing `--rizinrc` paths.
     async fn apply_agent_config(&self, backend: &Backend) -> Result<(), RizinError> {
-        let batch = crate::config::AGENT_CONFIG_COMMANDS.join("; ");
-        let _ = backend.exec(&batch).await?;
+        if matches!(backend, Backend::Rpc(_)) {
+            let cmds: Vec<String> = crate::config::AGENT_CONFIG_COMMANDS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            let _ = backend.exec_batch(&cmds, false).await?;
+        } else {
+            let batch = crate::config::AGENT_CONFIG_COMMANDS.join("; ");
+            let _ = backend.exec(&batch).await?;
+        }
         if let Some(rc_path) = &self.config.rizinrc {
             if !rc_path.is_file() {
                 return Err(RizinError::FileNotFound(rc_path.display().to_string()));
@@ -1587,27 +1598,26 @@ impl SessionManager {
             Transport::Pipe => {
                 // Apply `bin.relocs=true` before binary load to match the
                 // in-process API backend (`Core::configure` before load).
-                let mut extra: Vec<String> = vec!["-e".to_string(), "bin.relocs=true".to_string()];
-                if write {
-                    extra.push("-w".to_string());
-                }
-                if let Some(a) = arch {
-                    extra.push("-a".to_string());
-                    extra.push(a.to_string());
-                }
-                if let Some(b) = bits {
-                    extra.push("-b".to_string());
-                    extra.push(b.to_string());
-                }
-                if let Some(addr) = base_addr {
-                    extra.push(if arch.is_some() { "-m" } else { "-B" }.to_string());
-                    extra.push(format!("0x{addr:x}"));
-                }
+                let extra = build_spawn_extra_args(write, arch, bits, base_addr);
                 Ok(Backend::Pipe(
                     RizinPipe::spawn(
                         &self.config.rizin_binary,
                         target,
                         &extra,
+                        self.config.startup_timeout,
+                        self.config.command_timeout,
+                    )
+                    .await?,
+                ))
+            }
+            Transport::Rpc => {
+                let extra = build_spawn_extra_args(write, arch, bits, base_addr);
+                Ok(Backend::Rpc(
+                    RizinRpc::spawn(
+                        &self.config.rizin_binary,
+                        target,
+                        &extra,
+                        self.config.no_shell,
                         self.config.startup_timeout,
                         self.config.command_timeout,
                     )
@@ -2411,14 +2421,137 @@ impl SessionManager {
     }
 
     /// Run a JSON command against `session_id` (or active/scoped) and parse its
-    /// output.
+    /// output. Uses native `cmdj` on `Transport::Rpc` to avoid double-parsing.
     ///
     /// # Errors
     /// As [`Self::cmd_in`], plus [`RizinError::EmptyJson`] or
     /// [`RizinError::Json`].
     pub async fn cmdj_in(&self, session_id: Option<&str>, cmd: &str) -> Result<Value, RizinError> {
-        let out = check(cmd, self.exec_in(session_id, cmd).await?)?;
-        parse_json(cmd, &out)
+        let cancel = self.current_cancel_token();
+        let Some(managed) = self.resolve_entry(session_id).await? else {
+            return Err(RizinError::NoFileOpen);
+        };
+        let mut slot = managed.inner.lock().await;
+        let Some(session) = slot.session.as_ref() else {
+            return Err(RizinError::NoFileOpen);
+        };
+        if !session.backend.is_alive() {
+            let reason = RizinError::SessionClosed.to_string();
+            slot.end(reason.clone());
+            managed.mark_meta_dead();
+            let jfile = slot.journal_file.clone();
+            let journal = slot.journal.clone();
+            drop(slot);
+            self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                .await;
+            return Err(RizinError::SessionClosed);
+        }
+        let result = session.backend.cmdj_cancellable(cmd, cancel.as_ref()).await;
+        if !session.backend.is_alive() {
+            let reason = match &result {
+                Err(e) => e.to_string(),
+                Ok(_) => RizinError::SessionClosed.to_string(),
+            };
+            slot.end(reason.clone());
+            managed.mark_meta_dead();
+            let jfile = slot.journal_file.clone();
+            let journal = slot.journal.clone();
+            drop(slot);
+            self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                .await;
+        }
+        result
+    }
+
+    /// Read raw bytes at a numeric address via native RPC `io.read` when the
+    /// active backend supports it. Returns `Ok(None)` when the backend does
+    /// not expose native binary I/O (caller should fall back to `p8`).
+    pub async fn try_io_read(
+        &self,
+        session_id: Option<&str>,
+        addr: u64,
+        size: usize,
+    ) -> Result<Option<Vec<u8>>, RizinError> {
+        let Some(managed) = self.resolve_entry(session_id).await? else {
+            return Err(RizinError::NoFileOpen);
+        };
+        let mut slot = managed.inner.lock().await;
+        let Some(session) = slot.session.as_ref() else {
+            return Err(RizinError::NoFileOpen);
+        };
+        if !session.backend.is_alive() {
+            let reason = RizinError::SessionClosed.to_string();
+            slot.end(reason.clone());
+            managed.mark_meta_dead();
+            let jfile = slot.journal_file.clone();
+            let journal = slot.journal.clone();
+            drop(slot);
+            self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                .await;
+            return Err(RizinError::SessionClosed);
+        }
+        let Some(result) = session.backend.io_read(addr, size).await else {
+            return Ok(None);
+        };
+        if !session.backend.is_alive() {
+            let reason = match &result {
+                Err(e) => e.to_string(),
+                Ok(_) => RizinError::SessionClosed.to_string(),
+            };
+            slot.end(reason.clone());
+            managed.mark_meta_dead();
+            let jfile = slot.journal_file.clone();
+            let journal = slot.journal.clone();
+            drop(slot);
+            self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                .await;
+        }
+        result.map(Some)
+    }
+
+    /// Write raw bytes at a numeric address via native RPC `io.write` when the
+    /// active backend supports it. Returns `Ok(false)` when unsupported.
+    pub async fn try_io_write(
+        &self,
+        session_id: Option<&str>,
+        addr: u64,
+        data: &[u8],
+    ) -> Result<bool, RizinError> {
+        let Some(managed) = self.resolve_entry(session_id).await? else {
+            return Err(RizinError::NoFileOpen);
+        };
+        let mut slot = managed.inner.lock().await;
+        let Some(session) = slot.session.as_ref() else {
+            return Err(RizinError::NoFileOpen);
+        };
+        if !session.backend.is_alive() {
+            let reason = RizinError::SessionClosed.to_string();
+            slot.end(reason.clone());
+            managed.mark_meta_dead();
+            let jfile = slot.journal_file.clone();
+            let journal = slot.journal.clone();
+            drop(slot);
+            self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                .await;
+            return Err(RizinError::SessionClosed);
+        }
+        let Some(result) = session.backend.io_write(addr, data).await else {
+            return Ok(false);
+        };
+        if !session.backend.is_alive() {
+            let reason = match &result {
+                Err(e) => e.to_string(),
+                Ok(_) => RizinError::SessionClosed.to_string(),
+            };
+            slot.end(reason.clone());
+            managed.mark_meta_dead();
+            let jfile = slot.journal_file.clone();
+            let journal = slot.journal.clone();
+            drop(slot);
+            self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                .await;
+        }
+        result.map(|()| true)
     }
 
     /// Run a JSON command against the active (or scoped) session and parse its
@@ -2429,6 +2562,31 @@ impl SessionManager {
     pub async fn cmdj(&self, cmd: &str) -> Result<Value, RizinError> {
         self.cmdj_in(None, cmd).await
     }
+}
+
+fn build_spawn_extra_args(
+    write: bool,
+    arch: Option<&str>,
+    bits: Option<u32>,
+    base_addr: Option<u64>,
+) -> Vec<String> {
+    let mut extra: Vec<String> = vec!["-e".to_string(), "bin.relocs=true".to_string()];
+    if write {
+        extra.push("-w".to_string());
+    }
+    if let Some(a) = arch {
+        extra.push("-a".to_string());
+        extra.push(a.to_string());
+    }
+    if let Some(b) = bits {
+        extra.push("-b".to_string());
+        extra.push(b.to_string());
+    }
+    if let Some(addr) = base_addr {
+        extra.push(if arch.is_some() { "-m" } else { "-B" }.to_string());
+        extra.push(format!("0x{addr:x}"));
+    }
+    extra
 }
 
 /// Extract the scheme prefix from a Rizin URI of the form `scheme://...`.

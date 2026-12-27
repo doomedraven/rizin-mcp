@@ -52,6 +52,21 @@ async fn sessions_after_a_timeout() {
             .await
             .expect("pipe: reopen right away");
         assert!(mgr.state().await.ended.is_none());
+
+        // The RPC backend also cleanly terminates a non-interruptible `!sleep`
+        // via its outer watchdog and allows immediate reopen.
+        if std::process::Command::new(config(Transport::Rpc).rizin_binary)
+            .arg("-h")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--rpc"))
+        {
+            let mgr = SessionManager::new(config(Transport::Rpc));
+            time_out(&mgr, Transport::Rpc, 5).await;
+            mgr.open("malloc://16", AnalysisLevel::None, false)
+                .await
+                .expect("rpc: reopen right away");
+            assert!(mgr.state().await.ended.is_none());
+        }
     }
 
     // In process, the call cannot be interrupted: until it returns, it holds

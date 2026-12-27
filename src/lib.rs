@@ -12,6 +12,11 @@
 //!   libraries are linked in and commands run against an `RzCore` in the same
 //!   process. This avoids the cost of spawning a process and shuffling bytes
 //!   over a pipe.
+//! * **JSON-RPC (`rpc`)**: spawns `rizin -N -q --rpc` and communicates over
+//!   LSP `Content-Length` framed JSON-RPC 2.0 on isolated stdio. Supports
+//!   single-RTT status/diagnostics/suggestions, native `cmdj`, `batch`,
+//!   base64 `io.read`/`io.write`, cooperative `cmd.timeout`/`SIGINT` aborts,
+//!   and optional `--no-shell` hardening.
 //! * **Pipe**: it spawns `rizin -q0` and talks to it over stdin/stdout exactly
 //!   like the official `rz-pipe` bindings — writing a command and reading the
 //!   result up to a terminating `NUL`. This needs no Rizin libraries at build
@@ -51,6 +56,7 @@ pub mod output;
 pub mod params;
 pub mod pipe;
 pub mod python;
+pub mod rpc;
 #[cfg(feature = "api")]
 pub mod rzcore;
 pub mod server;

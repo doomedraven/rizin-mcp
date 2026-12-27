@@ -24,11 +24,11 @@ use rizin_mcp::status::CmdStatus;
 fn transports() -> Vec<Transport> {
     #[cfg(feature = "api")]
     {
-        vec![Transport::Api, Transport::Pipe]
+        vec![Transport::Api, Transport::Pipe, Transport::Rpc]
     }
     #[cfg(not(feature = "api"))]
     {
-        vec![Transport::Pipe]
+        vec![Transport::Pipe, Transport::Rpc]
     }
 }
 

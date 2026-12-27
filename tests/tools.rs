@@ -19,8 +19,11 @@ fn transports() -> Vec<Transport> {
     t.push(Transport::Api);
     if pipe_available() {
         t.push(Transport::Pipe);
+        if rpc_available() {
+            t.push(Transport::Rpc);
+        }
     } else {
-        eprintln!("skipping the pipe backend: no runnable rizin");
+        eprintln!("skipping pipe/rpc backends: no runnable rizin");
     }
     t
 }
@@ -36,8 +39,20 @@ fn pipe_available() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+fn rpc_available() -> bool {
+    std::process::Command::new(rizin_binary())
+        .arg("-h")
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--rpc"))
+}
+
 /// A real ELF to analyze.
 fn target() -> String {
+    if let Ok(p) = std::env::var("RIZIN_MCP_TEST_TARGET")
+        && !p.is_empty()
+    {
+        return p;
+    }
     // GNU `ls` first: from Ubuntu 25.10 on, `ls` is the multicall binary of
     // uutils, a Rust program of 11.8 MB whose `main` only dispatches, and the
     // GNU one, from the required package gnu-coreutils, is `gnuls`.
@@ -75,7 +90,7 @@ impl Session {
         let server = RizinServer::new(config);
         let guard = match transport {
             Transport::Api => Some(API_LOCK.lock().await),
-            Transport::Pipe => None,
+            Transport::Pipe | Transport::Rpc => None,
         };
         tokio::spawn(async move {
             // Released only after the server, and its core, are gone.
@@ -385,7 +400,7 @@ async fn writes_are_verified() {
             .expect_err("bogus assembly");
         assert_eq!(err.code.0, -32001, "{t:?}");
         assert!(
-            err.message.contains("Cannot assemble"),
+            err.message.to_ascii_lowercase().contains("cannot assemble"),
             "{t:?}: {}",
             err.message
         );
@@ -801,12 +816,20 @@ async fn errors_say_what_went_wrong() {
 
         // A missing engine is skipped; one that fails is reported, not
         // retried with the next engine under a misleading "install" hint.
+        let decs = s.ok("decompilers", json!({})).await;
+        let expected_engine = if decs["ghidra"] == true {
+            "ghidra"
+        } else if decs["jsdec"] == true {
+            "jsdec"
+        } else {
+            "pseudo"
+        };
         let d = s
             .call("decompile", json!({ "at": "main" }))
             .await
             .expect("decompile");
         let meta = d.structured_content.unwrap();
-        assert_eq!(meta["decompiler"], "pseudo", "{t:?}: {meta}");
+        assert_eq!(meta["decompiler"], expected_engine, "{t:?}: {meta}");
         let err = s
             .call("decompile", json!({ "at": "0x0", "decompiler": "pseudo" }))
             .await
@@ -1132,8 +1155,16 @@ async fn function_summary_aggregates_in_one_call() {
             .collect();
         assert!(strings.iter().any(|s| !s.is_empty()), "{t:?}: {strings:?}");
         assert!(strings.iter().all(|s| s.is_ascii()), "{t:?}: {strings:?}");
+        let decs = s.ok("decompilers", json!({})).await;
+        let expected_engine = if decs["ghidra"] == true {
+            "ghidra"
+        } else if decs["jsdec"] == true {
+            "jsdec"
+        } else {
+            "pseudo"
+        };
         let snippet = &r["decompiled"];
-        assert_eq!(snippet["engine"], "pseudo", "{t:?}: {snippet}");
+        assert_eq!(snippet["engine"], expected_engine, "{t:?}: {snippet}");
         assert!(snippet["text"].as_str().unwrap().lines().count() <= 30);
         assert!(snippet["total_lines"].as_u64().unwrap() > 30, "{t:?}");
 
@@ -1601,7 +1632,7 @@ async fn multi_session_pool_and_routing() {
                 assert_eq!(err.code.0, -32602, "{err:?}");
                 assert!(err.message.contains("--transport pipe"), "{}", err.message);
             }
-            Transport::Pipe => {
+            Transport::Pipe | Transport::Rpc => {
                 let o_b = second
                     .expect("pipe opens 2nd session")
                     .structured_content
@@ -3207,7 +3238,10 @@ async fn decompile_auto_af_raw_guards_journaling_and_lru_eviction() {
 #[tokio::test]
 async fn decompile_pagination_cache_reuses_and_invalidates_on_mutation() {
     for t in transports() {
-        let s = Session::start(t, |_| {}).await;
+        let s = Session::start(t, |c| {
+            c.allow_write = true;
+        })
+        .await;
         s.ok(
             "open_file",
             json!({ "path": target(), "analysis": "basic" }),
@@ -3255,7 +3289,10 @@ async fn decompile_pagination_cache_reuses_and_invalidates_on_mutation() {
             .expect("decompile page 2");
         assert!(page2.is_error != Some(true), "{t:?}: {page2:?}");
         let sc2 = page2.structured_content.as_ref().expect("page2 meta");
-        assert_eq!(sc2["cached"], true, "{t:?}: second slice must hit cache: {sc2}");
+        assert_eq!(
+            sc2["cached"], true,
+            "{t:?}: second slice must hit cache: {sc2}"
+        );
         assert_eq!(sc2["total_lines"], sc1["total_lines"], "{t:?}: {sc2}");
 
         // Mutating the session (`rename_function` -> `record()`) invalidates the cache.

@@ -354,7 +354,9 @@ mod tests {
         let out = core.exec("wa \"bogus insn\"").await.expect("exec");
         assert!(out.status.is_failure(), "status: {:?}", out.status);
         assert!(
-            out.detail().contains("Cannot assemble"),
+            out.detail()
+                .to_ascii_lowercase()
+                .contains("cannot assemble"),
             "messages: {:?}",
             out.messages
         );
