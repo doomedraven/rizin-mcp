@@ -82,6 +82,10 @@ pub struct RpcCapabilities {
     pub diagnostics: bool,
     /// Whether structured `suggestion` objects are emitted on errors.
     pub suggestions: bool,
+    /// Whether `cmdj` supports server-side `offset`/`limit`/`fields`/element-boundary `max_bytes`.
+    pub cmdj_paginate: bool,
+    /// Whether `cmd`/`cmdj` supports `stream: true` (`rizin.chunk` notifications).
+    pub stream: bool,
 }
 
 impl RpcCapabilities {
@@ -111,8 +115,60 @@ impl RpcCapabilities {
             timeout: caps.contains("timeout"),
             diagnostics: caps.contains("diagnostics"),
             suggestions: caps.contains("suggestions"),
+            cmdj_paginate: caps.contains("cmdj.paginate"),
+            stream: caps.contains("stream"),
         }
     }
+}
+
+/// Pagination metadata returned by `cmdj` when array slicing or element-boundary
+/// truncation is active.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RpcPageInfo {
+    /// 0-based start index requested.
+    pub offset: u64,
+    /// Total number of elements in the source JSON array.
+    pub total: u64,
+    /// Number of elements returned in this response (or streamed chunks).
+    pub returned: u64,
+    /// Whether more elements remain after this page.
+    pub has_more: bool,
+    /// Next 0-based offset to pass for the following page.
+    pub next_offset: u64,
+}
+
+impl RpcPageInfo {
+    fn from_value(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        Some(Self {
+            offset: obj.get("offset").and_then(Value::as_u64).unwrap_or(0),
+            total: obj.get("total").and_then(Value::as_u64).unwrap_or(0),
+            returned: obj.get("returned").and_then(Value::as_u64).unwrap_or(0),
+            has_more: obj
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            next_offset: obj.get("next_offset").and_then(Value::as_u64).unwrap_or(0),
+        })
+    }
+}
+
+/// Optional server-side pagination, field projection, and streaming controls
+/// for `cmdj` requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RpcCmdjOptions {
+    /// 0-based start index into a top-level JSON array.
+    pub offset: Option<u64>,
+    /// Maximum number of elements to return from a top-level JSON array.
+    pub limit: Option<u64>,
+    /// Optional object key projection list (up to 64 keys).
+    pub fields: Option<Vec<String>>,
+    /// Element-boundary byte budget (keeps `json_valid: true` on arrays).
+    pub max_bytes: Option<u64>,
+    /// Stream response in `rizin.chunk` notifications to avoid monolithic frames.
+    pub stream: bool,
+    /// Optional per-chunk byte target when `stream` is true (1 KiB..4 MiB).
+    pub chunk_bytes: Option<usize>,
 }
 
 /// Output of a native `cmdj` JSON-RPC call.
@@ -122,6 +178,16 @@ pub struct RpcCmdjOutput {
     pub data: Option<Value>,
     /// Underlying command text/status/diagnostics (used for errors and fallback).
     pub cmd_output: CmdOutput,
+    /// Pagination metadata when array slicing/truncation/streaming was active.
+    pub page: Option<RpcPageInfo>,
+    /// Whether the response was truncated by `limit` or `max_bytes`.
+    pub truncated: bool,
+    /// Original un-truncated output byte size when reported by the server.
+    pub total_bytes: Option<u64>,
+    /// Whether the payload arrived via `rizin.chunk` notifications.
+    pub streamed: bool,
+    /// Number of `rizin.chunk` notifications received.
+    pub chunks: u64,
 }
 
 /// Internal request routed to the `rizin-rpc` worker thread.
@@ -129,11 +195,15 @@ enum RpcRequest {
     Cmd {
         cmd: String,
         timeout_secs: Option<u64>,
+        max_bytes: Option<u64>,
+        stream: bool,
+        chunk_bytes: Option<usize>,
         reply: oneshot::Sender<Result<CmdOutput, RizinError>>,
     },
     Cmdj {
         cmd: String,
         timeout_secs: Option<u64>,
+        options: RpcCmdjOptions,
         reply: oneshot::Sender<Result<RpcCmdjOutput, RizinError>>,
     },
     Batch {
@@ -358,6 +428,43 @@ impl RizinRpc {
             .send(RpcRequest::Cmd {
                 cmd: cmd.to_string(),
                 timeout_secs: self.rpc_timeout_secs(),
+                max_bytes: None,
+                stream: false,
+                chunk_bytes: None,
+                reply,
+            })
+            .map_err(|_| RizinError::WorkerGone)?;
+
+        self.await_reply(cmd, rx, cancel).await
+    }
+
+    /// Run a single command via JSON-RPC `cmd` using `rizin.chunk` streaming
+    /// (and optional `max_bytes` cap) so large text outputs avoid monolithic frames.
+    pub async fn exec_streamed(
+        &self,
+        cmd: &str,
+        chunk_bytes: Option<usize>,
+        max_bytes: Option<u64>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<CmdOutput, RizinError> {
+        validate_command(cmd)?;
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(RizinError::Cancelled {
+                cmd: cmd.to_string(),
+            });
+        }
+        if !self.is_alive() {
+            return Err(RizinError::SessionClosed);
+        }
+
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(RpcRequest::Cmd {
+                cmd: cmd.to_string(),
+                timeout_secs: self.rpc_timeout_secs(),
+                max_bytes,
+                stream: self.caps.stream,
+                chunk_bytes,
                 reply,
             })
             .map_err(|_| RizinError::WorkerGone)?;
@@ -370,6 +477,19 @@ impl RizinRpc {
     pub async fn cmdj_cancellable(
         &self,
         cmd: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<RpcCmdjOutput, RizinError> {
+        self.cmdj_with_options(cmd, RpcCmdjOptions::default(), cancel)
+            .await
+    }
+
+    /// Run a JSON command via native JSON-RPC `cmdj` with server-side array
+    /// pagination (`offset`/`limit`), key `fields` projection, element-boundary
+    /// `max_bytes`, and/or `rizin.chunk` streaming.
+    pub async fn cmdj_with_options(
+        &self,
+        cmd: &str,
+        options: RpcCmdjOptions,
         cancel: Option<&CancellationToken>,
     ) -> Result<RpcCmdjOutput, RizinError> {
         validate_command(cmd)?;
@@ -387,6 +507,7 @@ impl RizinRpc {
             .send(RpcRequest::Cmdj {
                 cmd: cmd.to_string(),
                 timeout_secs: self.rpc_timeout_secs(),
+                options,
                 reply,
             })
             .map_err(|_| RizinError::WorkerGone)?;
@@ -642,11 +763,24 @@ fn worker_loop(
             RpcRequest::Cmd {
                 cmd,
                 timeout_secs,
+                max_bytes,
+                stream,
+                chunk_bytes,
                 reply,
             } => {
                 let id = next_id;
                 next_id += 1;
-                let res = handle_cmd(&mut stdin, &mut io, &caps, id, &cmd, timeout_secs);
+                let res = handle_cmd(
+                    &mut stdin,
+                    &mut io,
+                    &caps,
+                    id,
+                    &cmd,
+                    timeout_secs,
+                    max_bytes,
+                    stream,
+                    chunk_bytes,
+                );
                 let fatal = is_transport_error(&res);
                 let _ = reply.send(res);
                 if fatal {
@@ -656,11 +790,12 @@ fn worker_loop(
             RpcRequest::Cmdj {
                 cmd,
                 timeout_secs,
+                options,
                 reply,
             } => {
                 let id = next_id;
                 next_id += 1;
-                let res = handle_cmdj(&mut stdin, &mut io, &caps, id, &cmd, timeout_secs);
+                let res = handle_cmdj(&mut stdin, &mut io, &caps, id, &cmd, timeout_secs, &options);
                 let fatal = is_transport_error(&res);
                 let _ = reply.send(res);
                 if fatal {
@@ -843,6 +978,7 @@ fn check_rpc_error(resp: &Value) -> Result<&Value, RizinError> {
         .ok_or_else(|| RizinError::Io(format!("malformed RPC response (missing result): {resp}")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_cmd(
     stdin: &mut ChildStdin,
     io: &mut RpcIo,
@@ -850,17 +986,37 @@ fn handle_cmd(
     id: u64,
     cmd: &str,
     timeout_secs: Option<u64>,
+    max_bytes: Option<u64>,
+    stream: bool,
+    chunk_bytes: Option<usize>,
 ) -> Result<CmdOutput, RizinError> {
+    let mut params = match build_cmd_params(cmd, caps, timeout_secs) {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    if let Some(mb) = max_bytes {
+        params.insert("max_bytes".into(), Value::from(mb));
+    }
+    if stream && caps.stream {
+        params.insert("stream".into(), Value::Bool(true));
+        if let Some(cb) = chunk_bytes {
+            params.insert("chunk_bytes".into(), Value::from(cb as u64));
+        }
+    }
     let req = json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "cmd",
-        "params": build_cmd_params(cmd, caps, timeout_secs),
+        "params": Value::Object(params),
     });
-    let resp = rpc_round_trip(stdin, io, &req, id)?;
+    let (resp, chunks) = rpc_round_trip_with_chunks(stdin, io, &req, id)?;
     let stderr_lines = io.take_stderr();
     let result = check_rpc_error(&resp)?;
-    extract_cmd_output(result, cmd, timeout_secs, stderr_lines)
+    let mut out = extract_cmd_output(result, cmd, timeout_secs, stderr_lines)?;
+    if result.get("streamed").and_then(Value::as_bool) == Some(true) {
+        out.output = chunks.into_text();
+    }
+    Ok(out)
 }
 
 fn handle_cmdj(
@@ -870,23 +1026,85 @@ fn handle_cmdj(
     id: u64,
     cmd: &str,
     timeout_secs: Option<u64>,
+    options: &RpcCmdjOptions,
 ) -> Result<RpcCmdjOutput, RizinError> {
+    let mut params = match build_cmd_params(cmd, caps, timeout_secs) {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    if let Some(mb) = options.max_bytes {
+        params.insert("max_bytes".into(), Value::from(mb));
+    }
+    if caps.cmdj_paginate {
+        if let Some(off) = options.offset {
+            params.insert("offset".into(), Value::from(off));
+        }
+        if let Some(lim) = options.limit {
+            params.insert("limit".into(), Value::from(lim));
+        }
+        if let Some(fields) = &options.fields {
+            params.insert("fields".into(), json!(fields));
+        }
+    }
+    if options.stream && caps.stream {
+        params.insert("stream".into(), Value::Bool(true));
+        if let Some(cb) = options.chunk_bytes {
+            params.insert("chunk_bytes".into(), Value::from(cb as u64));
+        }
+    }
     let req = json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "cmdj",
-        "params": build_cmd_params(cmd, caps, timeout_secs),
+        "params": Value::Object(params),
     });
-    let resp = rpc_round_trip(stdin, io, &req, id)?;
+    let (resp, chunks) = rpc_round_trip_with_chunks(stdin, io, &req, id)?;
     let stderr_lines = io.take_stderr();
     let result = check_rpc_error(&resp)?;
-    let cmd_output = extract_cmd_output(result, cmd, timeout_secs, stderr_lines)?;
-    let data = if result.get("json_valid").and_then(Value::as_bool) == Some(true) {
+    let mut cmd_output = extract_cmd_output(result, cmd, timeout_secs, stderr_lines)?;
+    let page = result.get("page").and_then(RpcPageInfo::from_value);
+    let truncated = result
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let total_bytes = result.get("total_bytes").and_then(Value::as_u64);
+    let streamed = result
+        .get("streamed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let chunk_count = result
+        .get("chunks")
+        .and_then(Value::as_u64)
+        .unwrap_or(chunks.count);
+    let json_valid = result.get("json_valid").and_then(Value::as_bool) == Some(true);
+
+    let data = if streamed {
+        if chunks.has_array {
+            Some(Value::Array(chunks.array_items))
+        } else {
+            let text = chunks.into_text();
+            if json_valid {
+                serde_json::from_str::<Value>(&text).ok()
+            } else {
+                cmd_output.output = text;
+                None
+            }
+        }
+    } else if json_valid {
         result.get("data").cloned()
     } else {
         None
     };
-    Ok(RpcCmdjOutput { data, cmd_output })
+
+    Ok(RpcCmdjOutput {
+        data,
+        cmd_output,
+        page,
+        truncated,
+        total_bytes,
+        streamed,
+        chunks: chunk_count,
+    })
 }
 
 fn handle_batch(
@@ -1009,29 +1227,76 @@ fn write_lsp_frame(stdin: &mut ChildStdin, payload: &Value) -> Result<(), RizinE
     Ok(())
 }
 
+#[derive(Default)]
+struct ChunkAccumulator {
+    text: String,
+    array_items: Vec<Value>,
+    has_array: bool,
+    count: u64,
+}
+
+impl ChunkAccumulator {
+    fn push(&mut self, params: &Value) {
+        self.count += 1;
+        if let Some(arr) = params.get("data").and_then(Value::as_array) {
+            self.has_array = true;
+            self.array_items.extend(arr.iter().cloned());
+        } else if let Some(s) = params.get("data").and_then(Value::as_str) {
+            self.text.push_str(s);
+        }
+    }
+
+    fn into_text(self) -> String {
+        self.text
+    }
+}
+
 fn rpc_round_trip(
     stdin: &mut ChildStdin,
     io: &mut RpcIo,
     req: &Value,
     expected_id: u64,
 ) -> Result<Value, RizinError> {
+    let (resp, _) = rpc_round_trip_with_chunks(stdin, io, req, expected_id)?;
+    Ok(resp)
+}
+
+fn rpc_round_trip_with_chunks(
+    stdin: &mut ChildStdin,
+    io: &mut RpcIo,
+    req: &Value,
+    expected_id: u64,
+) -> Result<(Value, ChunkAccumulator), RizinError> {
     for line in io.take_stderr() {
         tracing::warn!(target: "rizin", "{line}");
     }
     write_lsp_frame(stdin, req)?;
-    let raw = match io.read_frame().map_err(|e| RizinError::Io(e.to_string()))? {
-        Some(bytes) => bytes,
-        None => return Err(RizinError::Io("rizin --rpc closed stdout (EOF)".into())),
-    };
-    let resp: Value = serde_json::from_slice(&raw)
-        .map_err(|e| RizinError::Io(format!("invalid JSON from rizin --rpc: {e}")))?;
-    if resp.get("id").and_then(Value::as_u64) != Some(expected_id) {
-        return Err(RizinError::Io(format!(
-            "RPC id mismatch: expected {expected_id}, got {:?}",
-            resp.get("id")
-        )));
+    let mut chunks = ChunkAccumulator::default();
+    loop {
+        let raw = match io.read_frame().map_err(|e| RizinError::Io(e.to_string()))? {
+            Some(bytes) => bytes,
+            None => return Err(RizinError::Io("rizin --rpc closed stdout (EOF)".into())),
+        };
+        let resp: Value = serde_json::from_slice(&raw)
+            .map_err(|e| RizinError::Io(format!("invalid JSON from rizin --rpc: {e}")))?;
+        if resp.get("id").is_none()
+            && resp.get("method").and_then(Value::as_str) == Some("rizin.chunk")
+        {
+            if let Some(params) = resp.get("params")
+                && params.get("request_id").and_then(Value::as_u64) == Some(expected_id)
+            {
+                chunks.push(params);
+            }
+            continue;
+        }
+        if resp.get("id").and_then(Value::as_u64) != Some(expected_id) {
+            return Err(RizinError::Io(format!(
+                "RPC id mismatch: expected {expected_id}, got {:?}",
+                resp.get("id")
+            )));
+        }
+        return Ok((resp, chunks));
     }
-    Ok(resp)
 }
 
 /// Pure byte-stream parser for LSP `Content-Length` framed messages (with

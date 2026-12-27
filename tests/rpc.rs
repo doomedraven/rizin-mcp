@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use rizin_mcp::RizinError;
 use rizin_mcp::config::{ServerConfig, Transport};
-use rizin_mcp::rpc::RizinRpc;
+use rizin_mcp::rpc::{RizinRpc, RpcCmdjOptions};
 use rizin_mcp::session::{AnalysisLevel, OpenOptions, SessionManager};
 use rizin_mcp::status::CmdStatus;
 
@@ -277,4 +277,118 @@ async fn rpc_sigint_cancellation_preserves_session() {
         .expect("post-SIGINT exec");
     assert_eq!(ok.status, CmdStatus::Ok);
     assert!(ok.output.contains("alive_after_sigint"), "{ok:?}");
+}
+
+#[tokio::test]
+async fn rpc_cmdj_pagination_and_streaming() {
+    if !rpc_available() {
+        eprintln!("skipping rpc_cmdj_pagination_and_streaming: rizin lacks --rpc");
+        return;
+    }
+
+    let rpc = RizinRpc::spawn(
+        &rizin_binary(),
+        Some("malloc://4096"),
+        &["-n".into()],
+        false,
+        Duration::from_secs(15),
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("spawn rizin --rpc");
+
+    if !rpc.capabilities().cmdj_paginate || !rpc.capabilities().stream {
+        eprintln!(
+            "skipping: rizin --rpc lacks cmdj.paginate/stream: {:?}",
+            rpc.capabilities()
+        );
+        return;
+    }
+
+    // Seed 60 flags so `flj` exceeds 4 KiB.
+    let seed_cmds: Vec<String> = (0..60)
+        .map(|i| format!("f rpc_item_{i:02} 8 @ {}", i * 16))
+        .collect();
+    let batch_res = rpc.exec_batch(&seed_cmds, true).await.expect("seed flags");
+    assert_eq!(batch_res.len(), 60);
+
+    // 1. Paginated cmdj with field projection.
+    let page1 = rpc
+        .cmdj_with_options(
+            "flj",
+            RpcCmdjOptions {
+                offset: Some(5),
+                limit: Some(4),
+                fields: Some(vec!["name".into(), "offset".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("paginated flj");
+    assert!(page1.truncated);
+    assert!(page1.total_bytes.is_some());
+    let pinfo = page1.page.expect("page metadata");
+    assert_eq!(pinfo.offset, 5);
+    assert_eq!(pinfo.returned, 4);
+    assert!(pinfo.total >= 60);
+    assert!(pinfo.has_more);
+    assert_eq!(pinfo.next_offset, 9);
+    let arr = page1.data.expect("valid JSON array");
+    let items = arr.as_array().expect("array");
+    assert_eq!(items.len(), 4);
+    assert!(items[0].get("name").is_some());
+    assert!(items[0].get("offset").is_some());
+    assert!(
+        items[0].get("size").is_none(),
+        "fields projection must drop size"
+    );
+
+    // 2. Element-boundary max_bytes keeps valid JSON array.
+    let bounded = rpc
+        .cmdj_with_options(
+            "flj",
+            RpcCmdjOptions {
+                max_bytes: Some(256),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("max_bytes flj");
+    assert!(bounded.truncated);
+    let b_arr = bounded.data.expect("valid JSON under max_bytes");
+    assert!(!b_arr.as_array().expect("array").is_empty());
+
+    // 3. Streamed cmdj reassembles all elements across multiple rizin.chunk frames.
+    let streamed_j = rpc
+        .cmdj_with_options(
+            "flj",
+            RpcCmdjOptions {
+                fields: Some(vec!["name".into(), "offset".into()]),
+                stream: true,
+                chunk_bytes: Some(1024),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("streamed flj");
+    assert!(streamed_j.streamed);
+    assert!(
+        streamed_j.chunks >= 2,
+        "expected >= 2 chunks, got {}",
+        streamed_j.chunks
+    );
+    let s_items = streamed_j.data.expect("reassembled array");
+    assert!(s_items.as_array().expect("array").len() >= 60);
+
+    // 4. Streamed plain cmd reassembles full text across multiple rizin.chunk frames.
+    let streamed_txt = rpc
+        .exec_streamed("fl", Some(1024), None, None)
+        .await
+        .expect("streamed fl");
+    assert_eq!(streamed_txt.status, CmdStatus::Ok);
+    assert!(streamed_txt.output.contains("rpc_item_00"));
+    assert!(streamed_txt.output.contains("rpc_item_59"));
 }
