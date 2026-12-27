@@ -391,4 +391,40 @@ async fn rpc_cmdj_pagination_and_streaming() {
     assert_eq!(streamed_txt.status, CmdStatus::Ok);
     assert!(streamed_txt.output.contains("rpc_item_00"));
     assert!(streamed_txt.output.contains("rpc_item_59"));
+
+    // 5. Empty streamed array (offset >= total -> chunks: 0) still yields Some([]).
+    let empty_stream = rpc
+        .cmdj_with_options(
+            "flj",
+            RpcCmdjOptions {
+                offset: Some(9999),
+                stream: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("empty streamed flj");
+    assert!(empty_stream.streamed);
+    assert_eq!(empty_stream.chunks, 0);
+    assert_eq!(
+        empty_stream.data,
+        Some(serde_json::Value::Array(Vec::new())),
+        "empty streamed array must return Some([]) not None"
+    );
+
+    // 6. Tiny max_bytes (< 1 element) returns valid empty JSON array with truncated=true.
+    let tiny = rpc
+        .cmdj_with_options(
+            "flj",
+            RpcCmdjOptions {
+                max_bytes: Some(8),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("tiny max_bytes flj");
+    assert!(tiny.truncated);
+    assert_eq!(tiny.data, Some(serde_json::Value::Array(Vec::new())));
 }

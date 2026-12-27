@@ -1081,6 +1081,8 @@ fn handle_cmdj(
     let data = if streamed {
         if chunks.has_array {
             Some(Value::Array(chunks.array_items))
+        } else if chunks.count == 0 && json_valid {
+            result.get("data").cloned()
         } else {
             let text = chunks.into_text();
             if json_valid {
