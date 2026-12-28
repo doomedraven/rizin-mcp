@@ -561,8 +561,7 @@ impl PipeIo {
         if n == 0 {
             self.stderr = None;
         } else {
-            let chunk = buf[..n].to_vec();
-            self.keep_stderr(&chunk);
+            self.keep_stderr(&buf[..n]);
         }
         Ok(())
     }

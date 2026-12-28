@@ -190,6 +190,16 @@ pub struct RpcCmdjOutput {
     pub chunks: u64,
 }
 
+/// Output of a native `io.read` JSON-RPC call, preserving Rizin's `mapped`
+/// indicator alongside the raw bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RpcIoRead {
+    /// Raw bytes returned by `rz_io_read_at_mapped`.
+    pub data: Vec<u8>,
+    /// Whether the requested range was mapped in IO (`None` if omitted by server).
+    pub mapped: Option<bool>,
+}
+
 /// Internal request routed to the `rizin-rpc` worker thread.
 enum RpcRequest {
     Cmd {
@@ -215,7 +225,7 @@ enum RpcRequest {
     IoRead {
         addr: u64,
         size: usize,
-        reply: oneshot::Sender<Result<Vec<u8>, RizinError>>,
+        reply: oneshot::Sender<Result<RpcIoRead, RizinError>>,
     },
     IoWrite {
         addr: u64,
@@ -556,6 +566,12 @@ impl RizinRpc {
 
     /// Read `size` raw bytes (`1..=1 MiB`) at `addr` using native `io.read`.
     pub async fn io_read(&self, addr: u64, size: usize) -> Result<Vec<u8>, RizinError> {
+        self.io_read_mapped(addr, size).await.map(|r| r.data)
+    }
+
+    /// Read `size` raw bytes (`1..=1 MiB`) at `addr` using native `io.read`,
+    /// preserving the server's `mapped` flag alongside the bytes.
+    pub async fn io_read_mapped(&self, addr: u64, size: usize) -> Result<RpcIoRead, RizinError> {
         if !self.is_alive() {
             return Err(RizinError::SessionClosed);
         }
@@ -959,6 +975,29 @@ fn format_suggestion(sug: &serde_json::Map<String, Value>) -> Option<String> {
     Some(parts.join(" — "))
 }
 
+fn check_rpc_error_mut(resp: &mut Value) -> Result<&mut Value, RizinError> {
+    if let Some(err) = resp.get("error") {
+        let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown RPC error");
+        if code == -32602 {
+            return Err(RizinError::InvalidArgument {
+                arg: "rpc".into(),
+                reason: msg.to_string(),
+            });
+        }
+        return Err(RizinError::Io(format!("rizin --rpc error ({code}): {msg}")));
+    }
+    if resp.get("result").is_none() {
+        return Err(RizinError::Io(format!(
+            "malformed RPC response (missing result): {resp}"
+        )));
+    }
+    Ok(resp.get_mut("result").expect("checked above"))
+}
+
 fn check_rpc_error(resp: &Value) -> Result<&Value, RizinError> {
     if let Some(err) = resp.get("error") {
         let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
@@ -1058,9 +1097,9 @@ fn handle_cmdj(
         "method": "cmdj",
         "params": Value::Object(params),
     });
-    let (resp, chunks) = rpc_round_trip_with_chunks(stdin, io, &req, id)?;
+    let (mut resp, chunks) = rpc_round_trip_with_chunks(stdin, io, &req, id)?;
     let stderr_lines = io.take_stderr();
-    let result = check_rpc_error(&resp)?;
+    let result = check_rpc_error_mut(&mut resp)?;
     let mut cmd_output = extract_cmd_output(result, cmd, timeout_secs, stderr_lines)?;
     let page = result.get("page").and_then(RpcPageInfo::from_value);
     let truncated = result
@@ -1082,7 +1121,7 @@ fn handle_cmdj(
         if chunks.has_array {
             Some(Value::Array(chunks.array_items))
         } else if chunks.count == 0 && json_valid {
-            result.get("data").cloned()
+            result.get_mut("data").map(Value::take)
         } else {
             let text = chunks.into_text();
             if json_valid {
@@ -1093,7 +1132,7 @@ fn handle_cmdj(
             }
         }
     } else if json_valid {
-        result.get("data").cloned()
+        result.get_mut("data").map(Value::take)
     } else {
         None
     };
@@ -1155,13 +1194,27 @@ fn handle_batch(
     Ok(out)
 }
 
+fn parse_io_read_result(result: &Value) -> Result<RpcIoRead, RizinError> {
+    let b64 = result
+        .get("data_b64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            RizinError::Io("malformed io.read RPC response (missing data_b64)".into())
+        })?;
+    let data = BASE64
+        .decode(b64)
+        .map_err(|e| RizinError::Io(format!("invalid base64 in io.read response: {e}")))?;
+    let mapped = result.get("mapped").and_then(Value::as_bool);
+    Ok(RpcIoRead { data, mapped })
+}
+
 fn handle_io_read(
     stdin: &mut ChildStdin,
     io: &mut RpcIo,
     id: u64,
     addr: u64,
     size: usize,
-) -> Result<Vec<u8>, RizinError> {
+) -> Result<RpcIoRead, RizinError> {
     let req = json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -1174,15 +1227,7 @@ fn handle_io_read(
     let resp = rpc_round_trip(stdin, io, &req, id)?;
     let _ = io.take_stderr();
     let result = check_rpc_error(&resp)?;
-    let b64 = result
-        .get("data_b64")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            RizinError::Io("malformed io.read RPC response (missing data_b64)".into())
-        })?;
-    BASE64
-        .decode(b64)
-        .map_err(|e| RizinError::Io(format!("invalid base64 in io.read response: {e}")))
+    parse_io_read_result(result)
 }
 
 fn handle_io_write(
@@ -1238,13 +1283,17 @@ struct ChunkAccumulator {
 }
 
 impl ChunkAccumulator {
-    fn push(&mut self, params: &Value) {
+    fn push(&mut self, params: &mut Value) {
         self.count += 1;
-        if let Some(arr) = params.get("data").and_then(Value::as_array) {
-            self.has_array = true;
-            self.array_items.extend(arr.iter().cloned());
-        } else if let Some(s) = params.get("data").and_then(Value::as_str) {
-            self.text.push_str(s);
+        match params.get_mut("data").map(Value::take) {
+            Some(Value::Array(arr)) => {
+                self.has_array = true;
+                self.array_items.extend(arr);
+            }
+            Some(Value::String(s)) => {
+                self.text.push_str(&s);
+            }
+            _ => {}
         }
     }
 
@@ -1279,12 +1328,12 @@ fn rpc_round_trip_with_chunks(
             Some(bytes) => bytes,
             None => return Err(RizinError::Io("rizin --rpc closed stdout (EOF)".into())),
         };
-        let resp: Value = serde_json::from_slice(&raw)
+        let mut resp: Value = serde_json::from_slice(&raw)
             .map_err(|e| RizinError::Io(format!("invalid JSON from rizin --rpc: {e}")))?;
         if resp.get("id").is_none()
             && resp.get("method").and_then(Value::as_str) == Some("rizin.chunk")
         {
-            if let Some(params) = resp.get("params")
+            if let Some(params) = resp.get_mut("params")
                 && params.get("request_id").and_then(Value::as_u64) == Some(expected_id)
             {
                 chunks.push(params);
@@ -1306,10 +1355,32 @@ fn rpc_round_trip_with_chunks(
 #[derive(Default)]
 struct LspFramer {
     pending: Vec<u8>,
+    read_pos: usize,
 }
 
 impl LspFramer {
+    fn unread(&self) -> &[u8] {
+        &self.pending[self.read_pos..]
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.read_pos == 0 {
+            return;
+        }
+        if self.read_pos >= self.pending.len() {
+            self.pending.clear();
+            self.read_pos = 0;
+            if self.pending.capacity() > 256 * 1024 {
+                self.pending.shrink_to(64 * 1024);
+            }
+        } else if self.read_pos >= 64 * 1024 && self.read_pos * 2 >= self.pending.len() {
+            self.pending.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+    }
+
     fn push(&mut self, bytes: &[u8]) {
+        self.maybe_compact();
         self.pending.extend_from_slice(bytes);
     }
 
@@ -1318,59 +1389,60 @@ impl LspFramer {
     /// Returns `Ok(None)` if more bytes are needed, `Err` on malformed headers
     /// or oversized `Content-Length`.
     fn next_frame(&mut self) -> Result<Option<Vec<u8>>, String> {
-        // Trim leading blank lines / whitespace between frames.
-        let trim = self
-            .pending
+        // Advance past leading blank lines / whitespace between frames without shifting.
+        let unread = self.unread();
+        let trim = unread
             .iter()
             .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-            .unwrap_or(self.pending.len());
-        if trim > 0 {
-            self.pending.drain(..trim);
-        }
-        if self.pending.is_empty() {
+            .unwrap_or(unread.len());
+        self.read_pos += trim;
+        if self.read_pos >= self.pending.len() {
+            self.maybe_compact();
             return Ok(None);
         }
 
+        let buf = self.unread();
         // Check if this begins an LSP header block (`Content-Length:` / `Content-Type:`).
-        let is_header = self.pending.starts_with(b"Content-")
-            || self.pending.starts_with(b"content-")
-            || self
-                .pending
+        let is_header = buf.starts_with(b"Content-")
+            || buf.starts_with(b"content-")
+            || buf
                 .get(..8)
                 .is_some_and(|p| p.eq_ignore_ascii_case(b"content-"));
 
         if !is_header {
             // If we have fewer than 8 bytes and they could still be a prefix of "content-", wait.
-            if self.pending.len() < 8 && b"content-".starts_with(&self.pending.to_ascii_lowercase())
-            {
+            if buf.len() < 8 && b"content-".starts_with(&buf.to_ascii_lowercase()) {
                 return Ok(None);
             }
             // NDJSON fallback line.
-            if let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
-                let mut line: Vec<u8> = self.pending.drain(..=nl).collect();
-                while matches!(line.last(), Some(b'\n' | b'\r')) {
-                    line.pop();
+            if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                let mut end = nl;
+                while end > 0 && matches!(buf[end - 1], b'\n' | b'\r') {
+                    end -= 1;
                 }
+                let line = buf[..end].to_vec();
+                self.read_pos += nl + 1;
+                self.maybe_compact();
                 return Ok(Some(line));
             }
-            if self.pending.len() > MAX_FRAME_BYTES {
+            if buf.len() > MAX_FRAME_BYTES {
                 return Err("NDJSON frame exceeds maximum size".into());
             }
             return Ok(None);
         }
 
         // Find header/body delimiter (`\r\n\r\n` or `\n\n`).
-        let (hdr_end, sep_len) = match find_header_end(&self.pending) {
+        let (hdr_end, sep_len) = match find_header_end(buf) {
             Some(pos) => pos,
             None => {
-                if self.pending.len() > 8192 {
+                if buf.len() > 8192 {
                     return Err("LSP header block too large".into());
                 }
                 return Ok(None);
             }
         };
 
-        let header_text = std::str::from_utf8(&self.pending[..hdr_end])
+        let header_text = std::str::from_utf8(&buf[..hdr_end])
             .map_err(|e| format!("non-UTF-8 LSP header: {e}"))?;
         let mut content_len: Option<usize> = None;
         for line in header_text.split('\n') {
@@ -1404,11 +1476,12 @@ impl LspFramer {
         let frame_end = body_start
             .checked_add(body_len)
             .ok_or_else(|| "Content-Length overflow".to_string())?;
-        if self.pending.len() < frame_end {
+        if buf.len() < frame_end {
             return Ok(None);
         }
-        let body = self.pending[body_start..frame_end].to_vec();
-        self.pending.drain(..frame_end);
+        let body = buf[body_start..frame_end].to_vec();
+        self.read_pos += frame_end;
+        self.maybe_compact();
         Ok(Some(body))
     }
 }
@@ -1536,8 +1609,7 @@ impl RpcIo {
         if n == 0 {
             self.stderr = None;
         } else {
-            let chunk = buf[..n].to_vec();
-            self.keep_stderr(&chunk);
+            self.keep_stderr(&buf[..n]);
         }
         Ok(())
     }
@@ -1659,6 +1731,95 @@ mod tests {
         });
         let err = extract_cmd_output(&result, "pdgj", Some(5), vec![]).unwrap_err();
         assert!(matches!(err, RizinError::CommandTimeout { secs: 5, .. }));
+    }
+
+    #[test]
+    fn chunk_accumulator_takes_ownership_for_array_and_text_chunks() {
+        let mut acc = ChunkAccumulator::default();
+        let mut p1 = json!({ "request_id": 1, "seq": 0, "data": [{"a": 1}, {"a": 2}] });
+        let mut p2 = json!({ "request_id": 1, "seq": 1, "data": [{"a": 3}] });
+        acc.push(&mut p1);
+        acc.push(&mut p2);
+        assert!(acc.has_array);
+        assert_eq!(acc.count, 2);
+        assert_eq!(
+            acc.array_items,
+            vec![json!({"a": 1}), json!({"a": 2}), json!({"a": 3})]
+        );
+        // Ownership moved via Value::take(): source params["data"] is now Null.
+        assert_eq!(p1["data"], Value::Null);
+        assert_eq!(p2["data"], Value::Null);
+
+        let mut txt = ChunkAccumulator::default();
+        let mut t1 = json!({ "request_id": 2, "seq": 0, "data": "hello " });
+        let mut t2 = json!({ "request_id": 2, "seq": 1, "data": "world" });
+        txt.push(&mut t1);
+        txt.push(&mut t2);
+        assert!(!txt.has_array);
+        assert_eq!(txt.count, 2);
+        assert_eq!(txt.into_text(), "hello world");
+    }
+
+    #[test]
+    fn lsp_framer_cursor_advances_and_compacts_across_large_bursts() {
+        let mut framer = LspFramer::default();
+        let mut expected = Vec::new();
+        let mut wire = Vec::new();
+        // Exceed the 64 KiB compaction threshold inside a single burst while leaving
+        // a trailing partial frame so mid-buffer compaction is exercised too.
+        for i in 0..80usize {
+            let body = format!("{{\"seq\":{i},\"pad\":\"{}\"}}", "x".repeat(1200));
+            wire.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+            wire.extend_from_slice(body.as_bytes());
+            expected.push(body.into_bytes());
+        }
+        let split = wire.len() - 40;
+        framer.push(&wire[..split]);
+        let mut got = Vec::new();
+        while let Some(f) = framer.next_frame().unwrap() {
+            got.push(f);
+        }
+        assert_eq!(got.len(), expected.len() - 1);
+        // Compaction must have shrunk read_pos back below half the buffer.
+        assert!(framer.read_pos < 64 * 1024);
+        framer.push(&wire[split..]);
+        while let Some(f) = framer.next_frame().unwrap() {
+            got.push(f);
+        }
+        assert_eq!(got, expected);
+        assert_eq!(framer.read_pos, 0);
+        assert!(framer.pending.is_empty());
+    }
+
+    #[test]
+    fn parse_io_read_result_preserves_mapped_flag() {
+        let b64 = BASE64.encode(b"\x7fELF");
+        let mapped_true = parse_io_read_result(&json!({
+            "addr": 0x1000,
+            "size": 4,
+            "mapped": true,
+            "data_b64": b64,
+        }))
+        .unwrap();
+        assert_eq!(mapped_true.data, b"\x7fELF");
+        assert_eq!(mapped_true.mapped, Some(true));
+
+        let mapped_false = parse_io_read_result(&json!({
+            "addr": 0xdeadbeefu64,
+            "size": 4,
+            "mapped": false,
+            "data_b64": BASE64.encode([0xffu8; 4]),
+        }))
+        .unwrap();
+        assert_eq!(mapped_false.data, vec![0xffu8; 4]);
+        assert_eq!(mapped_false.mapped, Some(false));
+
+        let legacy = parse_io_read_result(&json!({
+            "data_b64": BASE64.encode(b"ok"),
+        }))
+        .unwrap();
+        assert_eq!(legacy.data, b"ok");
+        assert_eq!(legacy.mapped, None);
     }
 
     proptest! {

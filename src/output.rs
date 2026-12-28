@@ -37,12 +37,23 @@ fn json_len(value: &Value) -> usize {
 pub fn paginate(items: Vec<Value>, page: Page, max_bytes: usize) -> Value {
     let total = items.len();
     let offset = page.offset.min(total);
+    let iter = items.into_iter().skip(offset);
+    let sliced: Vec<Value> = match page.limit {
+        Some(limit) => iter.take(limit).collect(),
+        None => iter.collect(),
+    };
+    paginate_slice(sliced, total, offset, max_bytes)
+}
+
+/// Format a pre-sliced page of `items` (e.g. from server-side RPC pagination)
+/// into the canonical `{"items", "total", "offset", "returned",
+/// "truncated"[, "next_offset"]}` envelope, enforcing `max_bytes` while
+/// keeping at least one item when `items` is non-empty so paging progresses.
+pub fn paginate_slice(items: Vec<Value>, total: usize, offset: usize, max_bytes: usize) -> Value {
+    let offset = offset.min(total);
     let mut returned = Vec::new();
     let mut size = 2; // the brackets
-    for item in items.into_iter().skip(offset) {
-        if page.limit.is_some_and(|l| returned.len() >= l) {
-            break;
-        }
+    for item in items {
         let len = json_len(&item) + 1; // the separating comma
         if !returned.is_empty() && size + len > max_bytes {
             break;
@@ -145,8 +156,43 @@ mod tests {
         let p = paginate(big.clone(), Page::ALL, 250);
         assert_eq!(p["returned"], 2);
         assert_eq!(p["next_offset"], 2);
-        let one = paginate(big, Page::ALL, 10);
+        let one = paginate(big.clone(), Page::ALL, 10);
         assert_eq!(one["returned"], 1);
+
+        // Pre-sliced server-side pages match paginate() identically across edge cases.
+        assert_eq!(
+            paginate_slice(big[1..4].to_vec(), 5, 1, 250),
+            paginate(
+                big.clone(),
+                Page {
+                    offset: 1,
+                    limit: Some(3)
+                },
+                250
+            )
+        );
+        assert_eq!(
+            paginate_slice(big[0..2].to_vec(), 5, 0, 10),
+            paginate(
+                big.clone(),
+                Page {
+                    offset: 0,
+                    limit: Some(2)
+                },
+                10
+            )
+        );
+        assert_eq!(
+            paginate_slice(Vec::new(), 3, 99, 1024),
+            paginate(
+                nums(3),
+                Page {
+                    offset: 99,
+                    limit: Some(10)
+                },
+                1024
+            )
+        );
     }
 
     #[test]

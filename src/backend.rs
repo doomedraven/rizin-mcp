@@ -11,10 +11,29 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::RizinError;
+use crate::output::Page;
 use crate::pipe::RizinPipe;
-use crate::rpc::RizinRpc;
+use crate::rpc::{RizinRpc, RpcCmdjOptions, RpcIoRead};
 use crate::status::CmdOutput;
 use crate::util::truncate;
+
+/// Result of a potentially server-side paginated JSON command.
+pub enum PagedCmdj {
+    /// Server-side pagination was performed (`Backend::Rpc` with `cmdj.paginate`):
+    /// `items` is already sliced to `[offset, offset + limit)` and `total` is
+    /// the full array length before slicing.
+    Paged {
+        /// Elements in the requested page slice.
+        items: Vec<Value>,
+        /// Total element count reported by Rizin before slicing.
+        total: usize,
+        /// Clamped 0-based start offset of `items`.
+        offset: usize,
+    },
+    /// Full un-sliced JSON value (non-RPC backend, older RPC server without
+    /// `cmdj.paginate`, or non-array JSON response).
+    Full(Value),
+}
 
 /// A live Rizin command channel: in-process API, `-q0` pipe, or `--rpc`.
 pub enum Backend {
@@ -91,6 +110,103 @@ impl Backend {
         }
     }
 
+    /// Run a JSON command returning both its raw [`CmdOutput`] (status and
+    /// diagnostics) and any natively parsed JSON payload from `Backend::Rpc`,
+    /// without failing on non-OK command status.
+    pub async fn cmdj_raw_cancellable(
+        &self,
+        cmd: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(CmdOutput, Option<Value>), RizinError> {
+        match self {
+            Backend::Rpc(r) => {
+                let res = r.cmdj_cancellable(cmd, cancel).await?;
+                Ok((res.cmd_output, res.data))
+            }
+            _ => {
+                let out = self.exec_cancellable(cmd, cancel).await?;
+                Ok((out, None))
+            }
+        }
+    }
+
+    /// Run a JSON command with optional field projection and `rizin.chunk`
+    /// streaming on `Backend::Rpc` (avoiding unused keys and the 64 MiB
+    /// single-frame ceiling on large tables). Falls back to plain `cmdj` on
+    /// other backends or older RPC servers.
+    pub async fn cmdj_projected_streamed(
+        &self,
+        cmd: &str,
+        fields: Option<&[&str]>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Value, RizinError> {
+        match self {
+            Backend::Rpc(r) => {
+                let caps = r.capabilities();
+                let opts = RpcCmdjOptions {
+                    fields: if caps.cmdj_paginate {
+                        fields.map(|fs| fs.iter().map(|s| (*s).to_string()).collect())
+                    } else {
+                        None
+                    },
+                    stream: caps.stream,
+                    ..Default::default()
+                };
+                let res = r.cmdj_with_options(cmd, opts, cancel).await?;
+                let out = check(cmd, res.cmd_output)?;
+                if let Some(val) = res.data {
+                    return Ok(val);
+                }
+                parse_json(cmd, &out)
+            }
+            _ => self.cmdj_cancellable(cmd, cancel).await,
+        }
+    }
+
+    /// Run a JSON listing command with server-side `offset`/`limit` slicing
+    /// and `rizin.chunk` streaming when `Backend::Rpc` advertises
+    /// `cmdj.paginate`. Falls back to returning [`PagedCmdj::Full`] on other
+    /// backends or non-array payloads.
+    pub async fn cmdj_paged(
+        &self,
+        cmd: &str,
+        page: Page,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<PagedCmdj, RizinError> {
+        match self {
+            Backend::Rpc(r) if r.capabilities().cmdj_paginate => {
+                let opts = RpcCmdjOptions {
+                    offset: Some(page.offset as u64),
+                    limit: page.limit.map(|l| l as u64),
+                    stream: r.capabilities().stream,
+                    ..Default::default()
+                };
+                let res = r.cmdj_with_options(cmd, opts, cancel).await?;
+                let out = check(cmd, res.cmd_output)?;
+                let val = match res.data {
+                    Some(v) => v,
+                    None => parse_json(cmd, &out)?,
+                };
+                if let (Value::Array(_), Some(pinfo)) = (&val, res.page) {
+                    let total = usize::try_from(pinfo.total).unwrap_or(usize::MAX);
+                    let offset = usize::try_from(pinfo.offset)
+                        .unwrap_or(usize::MAX)
+                        .min(total);
+                    let Value::Array(items) = val else {
+                        unreachable!()
+                    };
+                    return Ok(PagedCmdj::Paged {
+                        items,
+                        total,
+                        offset,
+                    });
+                }
+                Ok(PagedCmdj::Full(val))
+            }
+            _ => Ok(PagedCmdj::Full(self.cmdj_cancellable(cmd, cancel).await?)),
+        }
+    }
+
     /// Execute multiple commands in order; uses native JSON-RPC `batch` in a
     /// single RTT on `Backend::Rpc` when supported.
     pub async fn exec_batch(
@@ -118,8 +234,20 @@ impl Backend {
     /// Read raw bytes via native `io.read` when supported by the backend (`Rpc`).
     /// Returns `None` when the backend does not support native binary I/O.
     pub async fn io_read(&self, addr: u64, size: usize) -> Option<Result<Vec<u8>, RizinError>> {
+        self.io_read_mapped(addr, size)
+            .await
+            .map(|res| res.map(|r| r.data))
+    }
+
+    /// Read raw bytes and IO mapping telemetry via native `io.read` when
+    /// supported by the backend (`Rpc`). Returns `None` when unsupported.
+    pub async fn io_read_mapped(
+        &self,
+        addr: u64,
+        size: usize,
+    ) -> Option<Result<RpcIoRead, RizinError>> {
         match self {
-            Backend::Rpc(r) if r.capabilities().io_read => Some(r.io_read(addr, size).await),
+            Backend::Rpc(r) if r.capabilities().io_read => Some(r.io_read_mapped(addr, size).await),
             _ => None,
         }
     }
