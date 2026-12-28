@@ -1499,15 +1499,41 @@ impl SessionManager {
     }
 
     async fn collect_triage_summary(backend: &Backend) -> Value {
+        const FUNC_FIELDS: &[&str] = &["offset", "name", "size", "nbbs"];
+        const STR_FIELDS: &[&str] = &["string", "value", "section"];
+        const IMP_FIELDS: &[&str] = &["name", "libname"];
+        const EXP_FIELDS: &[&str] = &["name"];
+        const SEC_FIELDS: &[&str] = &["name", "vaddr", "size", "vsize", "perm", "entropy"];
+
         let array_of = |v: Result<Value, RizinError>| match v {
             Ok(Value::Array(a)) => a,
             _ => Vec::new(),
         };
-        let funcs = array_of(backend.cmdj("aflj").await);
-        let strings = array_of(backend.cmdj("izzj").await);
-        let imports = array_of(backend.cmdj("iij").await);
-        let exports = array_of(backend.cmdj("iEj").await);
-        let sections = array_of(backend.cmdj("iSj").await);
+        let funcs = array_of(
+            backend
+                .cmdj_projected_streamed("aflj", Some(FUNC_FIELDS), None)
+                .await,
+        );
+        let strings = array_of(
+            backend
+                .cmdj_projected_streamed("izzj", Some(STR_FIELDS), None)
+                .await,
+        );
+        let imports = array_of(
+            backend
+                .cmdj_projected_streamed("iij", Some(IMP_FIELDS), None)
+                .await,
+        );
+        let exports = array_of(
+            backend
+                .cmdj_projected_streamed("iEj", Some(EXP_FIELDS), None)
+                .await,
+        );
+        let sections = array_of(
+            backend
+                .cmdj_projected_streamed("iSj", Some(SEC_FIELDS), None)
+                .await,
+        );
         crate::util::build_triage_summary_from_json(&funcs, &strings, &imports, &exports, &sections)
     }
 
@@ -2117,6 +2143,7 @@ impl SessionManager {
         if slot.session.as_ref().is_some_and(|s| !s.backend.is_alive()) {
             let reason = RizinError::SessionClosed.to_string();
             slot.end(reason.clone());
+            managed.mark_meta_dead();
             let jfile = slot.journal_file.clone();
             let journal = slot.journal.clone();
             drop(slot);
@@ -2127,23 +2154,42 @@ impl SessionManager {
 
         let needed = crate::sqlite::extract_referenced_tables(statements);
         let rev = slot.mutation_rev;
+        let cancel = Self::current_scoped_cancel();
         if slot.sqlite.is_none() {
             slot.sqlite = Some(crate::sqlite::SqliteMirror::create(rev)?);
         }
-        let db_path = {
+        let (sync_res, alive, db_path) = {
             let Slot {
                 session, sqlite, ..
             } = &mut *slot;
             let sess = session.as_ref().expect("checked above");
             let mirror = sqlite.as_mut().expect("initialized above");
-            mirror
-                .sync_tables(&sess.backend, rev, refresh, &needed)
-                .await?;
-            mirror.path().to_path_buf()
+            let res = mirror
+                .sync_tables(&sess.backend, rev, refresh, &needed, cancel.as_ref())
+                .await;
+            let alive = sess.backend.is_alive();
+            (res, alive, mirror.path().to_path_buf())
         };
+        if !alive {
+            let reason = match &sync_res {
+                Err(e) => e.to_string(),
+                Ok(()) => RizinError::SessionClosed.to_string(),
+            };
+            slot.end(reason.clone());
+            managed.mark_meta_dead();
+            let jfile = slot.journal_file.clone();
+            let journal = slot.journal.clone();
+            drop(slot);
+            self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                .await;
+            return Err(match sync_res {
+                Err(e) => e,
+                Ok(()) => RizinError::SessionClosed,
+            });
+        }
+        sync_res?;
 
         let stmts = statements.to_vec();
-        let cancel = Self::current_scoped_cancel();
         tokio::task::spawn_blocking(move || {
             crate::sqlite::run_readonly_queries(&db_path, &stmts, max_rows, format_hex, cancel)
         })
@@ -2472,6 +2518,20 @@ impl SessionManager {
         addr: u64,
         size: usize,
     ) -> Result<Option<Vec<u8>>, RizinError> {
+        Ok(self
+            .try_io_read_mapped(session_id, addr, size)
+            .await?
+            .map(|r| r.data))
+    }
+
+    /// Read raw bytes and IO mapping telemetry at a numeric address via native
+    /// RPC `io.read` when supported. Returns `Ok(None)` when unsupported.
+    pub async fn try_io_read_mapped(
+        &self,
+        session_id: Option<&str>,
+        addr: u64,
+        size: usize,
+    ) -> Result<Option<crate::rpc::RpcIoRead>, RizinError> {
         let Some(managed) = self.resolve_entry(session_id).await? else {
             return Err(RizinError::NoFileOpen);
         };
@@ -2490,7 +2550,7 @@ impl SessionManager {
                 .await;
             return Err(RizinError::SessionClosed);
         }
-        let Some(result) = session.backend.io_read(addr, size).await else {
+        let Some(result) = session.backend.io_read_mapped(addr, size).await else {
             return Ok(None);
         };
         if !session.backend.is_alive() {
@@ -2561,6 +2621,136 @@ impl SessionManager {
     /// As [`Self::cmdj_in`].
     pub async fn cmdj(&self, cmd: &str) -> Result<Value, RizinError> {
         self.cmdj_in(None, cmd).await
+    }
+
+    /// Run a JSON command against the active (or scoped) session returning its
+    /// raw [`CmdOutput`] and any natively parsed JSON payload from `Backend::Rpc`,
+    /// without converting non-OK statuses into errors.
+    pub async fn cmdj_raw(&self, cmd: &str) -> Result<(CmdOutput, Option<Value>), RizinError> {
+        let cancel = self.current_cancel_token();
+        let Some(managed) = self.resolve_entry(None).await? else {
+            return Err(RizinError::NoFileOpen);
+        };
+        let mut slot = managed.inner.lock().await;
+        let Some(session) = slot.session.as_ref() else {
+            return Err(RizinError::NoFileOpen);
+        };
+        if !session.backend.is_alive() {
+            let reason = RizinError::SessionClosed.to_string();
+            slot.end(reason.clone());
+            managed.mark_meta_dead();
+            let jfile = slot.journal_file.clone();
+            let journal = slot.journal.clone();
+            drop(slot);
+            self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                .await;
+            return Err(RizinError::SessionClosed);
+        }
+        let result = session
+            .backend
+            .cmdj_raw_cancellable(cmd, cancel.as_ref())
+            .await;
+        if !session.backend.is_alive() {
+            let reason = match &result {
+                Err(e) => e.to_string(),
+                Ok(_) => RizinError::SessionClosed.to_string(),
+            };
+            slot.end(reason.clone());
+            managed.mark_meta_dead();
+            let jfile = slot.journal_file.clone();
+            let journal = slot.journal.clone();
+            drop(slot);
+            self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                .await;
+        }
+        result
+    }
+
+    /// Run a JSON listing command against the active (or scoped) session with
+    /// server-side `offset`/`limit` pagination and `rizin.chunk` streaming when
+    /// supported by `Transport::Rpc`.
+    pub async fn cmdj_paged(
+        &self,
+        cmd: &str,
+        page: crate::output::Page,
+    ) -> Result<crate::backend::PagedCmdj, RizinError> {
+        let cancel = self.current_cancel_token();
+        let Some(managed) = self.resolve_entry(None).await? else {
+            return Err(RizinError::NoFileOpen);
+        };
+        let mut slot = managed.inner.lock().await;
+        let Some(session) = slot.session.as_ref() else {
+            return Err(RizinError::NoFileOpen);
+        };
+        if !session.backend.is_alive() {
+            let reason = RizinError::SessionClosed.to_string();
+            slot.end(reason.clone());
+            managed.mark_meta_dead();
+            let jfile = slot.journal_file.clone();
+            let journal = slot.journal.clone();
+            drop(slot);
+            self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                .await;
+            return Err(RizinError::SessionClosed);
+        }
+        let result = session.backend.cmdj_paged(cmd, page, cancel.as_ref()).await;
+        if !session.backend.is_alive() {
+            let reason = match &result {
+                Err(e) => e.to_string(),
+                Ok(_) => RizinError::SessionClosed.to_string(),
+            };
+            slot.end(reason.clone());
+            managed.mark_meta_dead();
+            let jfile = slot.journal_file.clone();
+            let journal = slot.journal.clone();
+            drop(slot);
+            self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                .await;
+        }
+        result
+    }
+
+    /// Execute multiple commands in order against the active (or scoped)
+    /// session, using native JSON-RPC `batch` in a single round-trip on
+    /// `Transport::Rpc` when supported.
+    pub async fn exec_batch(
+        &self,
+        cmds: &[String],
+        stop_on_error: bool,
+    ) -> Result<Vec<CmdOutput>, RizinError> {
+        let Some(managed) = self.resolve_entry(None).await? else {
+            return Err(RizinError::NoFileOpen);
+        };
+        let mut slot = managed.inner.lock().await;
+        let Some(session) = slot.session.as_ref() else {
+            return Err(RizinError::NoFileOpen);
+        };
+        if !session.backend.is_alive() {
+            let reason = RizinError::SessionClosed.to_string();
+            slot.end(reason.clone());
+            managed.mark_meta_dead();
+            let jfile = slot.journal_file.clone();
+            let journal = slot.journal.clone();
+            drop(slot);
+            self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                .await;
+            return Err(RizinError::SessionClosed);
+        }
+        let result = session.backend.exec_batch(cmds, stop_on_error).await;
+        if !session.backend.is_alive() {
+            let reason = match &result {
+                Err(e) => e.to_string(),
+                Ok(_) => RizinError::SessionClosed.to_string(),
+            };
+            slot.end(reason.clone());
+            managed.mark_meta_dead();
+            let jfile = slot.journal_file.clone();
+            let journal = slot.journal.clone();
+            drop(slot);
+            self.mark_dead_in_pool(&managed.id, reason, jfile, journal)
+                .await;
+        }
+        result
     }
 }
 
@@ -3005,5 +3195,80 @@ mod tests {
 
         let _ = mgr.close().await;
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(all(unix, feature = "sqlite"))]
+    #[tokio::test]
+    async fn sql_query_surfaces_backend_crash_and_evicts_dead_session() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rizin-mcp-sql-crash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake_rizin_sql_crash.sh");
+        // Succeeds on startup, config, and `ij`, then crashes (EOF) on `aflj`.
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+printf '\0'
+while IFS= read -r cmd; do
+  if [ "$cmd" = "_sj" ]; then
+    printf '{"status":"OK"}\0'
+    continue
+  fi
+  case "$cmd" in
+    ij)
+      printf '{"core":{"file":"mock"},"bin":{"bits":64}}\0'
+      ;;
+    aflj)
+      exit 1
+      ;;
+    *)
+      printf '\0'
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mgr = SessionManager::new(ServerConfig {
+            transport: Transport::Pipe,
+            rizin_binary: script.to_string_lossy().into_owned(),
+            startup_timeout: std::time::Duration::from_secs(5),
+            command_timeout: std::time::Duration::from_secs(5),
+            ..Default::default()
+        });
+        mgr.open("malloc://64", AnalysisLevel::None, false)
+            .await
+            .expect("open mock session");
+        assert_eq!(mgr.list_sessions().await.len(), 1);
+
+        let err = mgr
+            .sql_query(
+                &["SELECT addr, name, is_lib FROM functions".into()],
+                50,
+                false,
+                true,
+            )
+            .await
+            .expect_err("backend crash during sql_query must return error, not 0 rows");
+        assert!(
+            matches!(err, RizinError::Io(_) | RizinError::SessionClosed),
+            "expected backend error, got {err:?}"
+        );
+        assert!(
+            mgr.list_sessions().await.is_empty(),
+            "dead session must be removed from pool after sql_query failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

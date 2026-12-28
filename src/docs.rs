@@ -42,14 +42,14 @@ Capabilities:
 - Enforces read-only access via `SQLITE_OPEN_READ_ONLY`, a C-level SQLite authorizer blocking writes/DDL/`ATTACH`/mutating `PRAGMA`, row limits (`max_rows`, default 200, max 2000), and progress-handler timeout/cancellation.
 
 ## Pre-Built Views
-- `v_function_hotspots`: `(addr, addr_hex, name, size, realsz, nbbs, edges, cc, ninstrs, xrefs_in, xrefs_out)`
+- `v_function_hotspots`: `(addr, addr_hex, name, size, realsz, nbbs, edges, cc, ninstrs, xrefs_in, xrefs_out, is_lib)`
 - `v_string_xrefs`: `(string_addr, string_addr_hex, string_type, section, string_value, xref_addr, xref_addr_hex, xref_type, func_addr, func_addr_hex, func_name)`
 - `v_import_xrefs`: `(libname, import_name, import_addr, import_addr_hex, xref_addr, xref_addr_hex, xref_type, func_addr, func_addr_hex, func_name)`
 - `v_callgraph`: `(caller_addr, caller_addr_hex, caller_name, callsite_addr, callsite_addr_hex, callee_addr, callee_addr_hex, callee_name)`
-- `v_reachable_functions`: `(addr, addr_hex, name, size, cc, ninstrs, min_depth, root_kind)` — functions reachable from `entries`, `exports`, or standard entry symbols (`entry0`/`main`/`DllMain`) across `v_callgraph` (depth <= 32, cycle-safe)
+- `v_reachable_functions`: `(addr, addr_hex, name, size, cc, ninstrs, min_depth, root_kind, is_lib)` — functions reachable from `entries`, `exports`, or standard entry symbols (`entry0`/`main`/`DllMain`) across `v_callgraph` (depth <= 32, cycle-safe)
 
 ## Base Tables
-- `functions(addr, name, size, realsz, nbbs, edges, cc, ninstrs, nargs, nlocals, signature, calltype)`
+- `functions(addr, name, size, realsz, nbbs, edges, cc, ninstrs, nargs, nlocals, signature, calltype, is_lib)`
 - `strings(vaddr, paddr, length, size, section, type, value)`
 - `imports(ordinal, name, libname, bind, type, plt)`
 - `exports(vaddr, paddr, name, type, size)`

@@ -24,7 +24,41 @@ use tokio_util::sync::CancellationToken;
 
 use crate::backend::Backend;
 use crate::error::RizinError;
+use crate::status::CmdStatus;
 use crate::util::lookup_containing_function;
+
+/// Field projections sent to `rizin --rpc` `cmdj` so `SqliteMirror::sync_tables`
+/// avoids serializing heavy unused nested arrays (such as `callrefs`/`datarefs`/
+/// `codexrefs`/`bpvars` on `aflj`).
+const FUNCTIONS_FIELDS: &[&str] = &[
+    "offset",
+    "addr",
+    "name",
+    "size",
+    "realsz",
+    "nbbs",
+    "edges",
+    "cc",
+    "ninstrs",
+    "nargs",
+    "nlocals",
+    "signature",
+    "calltype",
+    "is-lib",
+    "is_lib",
+];
+const STRINGS_FIELDS: &[&str] = &[
+    "vaddr", "paddr", "length", "size", "section", "type", "string", "value",
+];
+const IMPORTS_FIELDS: &[&str] = &["ordinal", "name", "libname", "bind", "type", "plt"];
+const EXPORTS_FIELDS: &[&str] = &["vaddr", "paddr", "name", "type", "size"];
+const SECTIONS_FIELDS: &[&str] = &["name", "vaddr", "paddr", "size", "vsize", "perm", "entropy"];
+const FLAGS_FIELDS: &[&str] = &["name", "offset", "size"];
+const XREFS_FIELDS: &[&str] = &["from", "to", "type", "opcode"];
+const COMMENTS_FIELDS: &[&str] = &["offset", "addr", "name", "text", "comment"];
+const ENTRIES_FIELDS: &[&str] = &[
+    "vaddr", "paddr", "baddr", "laddr", "hvaddr", "haddr", "type",
+];
 
 /// Default row cap per query statement.
 pub const DEFAULT_MAX_ROWS: usize = 200;
@@ -94,7 +128,8 @@ CREATE TABLE functions (
   nargs INTEGER,
   nlocals INTEGER,
   signature TEXT,
-  calltype TEXT
+  calltype TEXT,
+  is_lib INTEGER DEFAULT 0
 );
 CREATE TABLE strings (
   vaddr INTEGER PRIMARY KEY,
@@ -185,7 +220,8 @@ SELECT
   f.cc,
   f.ninstrs,
   (SELECT COUNT(*) FROM xrefs x WHERE x.to_addr = f.addr) AS xrefs_in,
-  (SELECT COUNT(*) FROM xrefs x WHERE x.from_function_ea = f.addr) AS xrefs_out
+  (SELECT COUNT(*) FROM xrefs x WHERE x.from_function_ea = f.addr) AS xrefs_out,
+  f.is_lib
 FROM functions f;
 
 CREATE VIEW v_string_xrefs AS
@@ -271,10 +307,11 @@ SELECT
   f.cc,
   f.ninstrs,
   MIN(w.depth) AS min_depth,
-  MIN(w.root_kind) AS root_kind
+  MIN(w.root_kind) AS root_kind,
+  f.is_lib
 FROM walk w
 JOIN functions f ON f.addr = w.addr
-GROUP BY f.addr, f.name, f.size, f.cc, f.ninstrs;
+GROUP BY f.addr, f.name, f.size, f.cc, f.ninstrs, f.is_lib;
 "#;
 
 /// Per-session SQLite WAL mirror backed by a private `0700` temp directory.
@@ -329,13 +366,17 @@ impl SqliteMirror {
     /// `mutation_rev`, resetting the DB if mutated or `force_refresh` is true.
     ///
     /// # Errors
-    /// Returns [`RizinError::Io`] if SQLite initialization or writes fail.
+    /// Propagates backend errors (timeouts, cancellation, I/O/framing failures,
+    /// dead sessions) and returns [`RizinError::Io`] if SQLite initialization
+    /// or writes fail. Tables are only marked loaded after the transaction
+    /// commits successfully.
     pub async fn sync_tables(
         &mut self,
         backend: &Backend,
         mutation_rev: u64,
         force_refresh: bool,
         needed: &BTreeSet<String>,
+        cancel: Option<&CancellationToken>,
     ) -> Result<(), RizinError> {
         let need_reset = force_refresh || self.rev != mutation_rev || !self.path.is_file();
         if need_reset {
@@ -373,44 +414,69 @@ impl SqliteMirror {
         }
 
         // Collect Rizin JSON payloads asynchronously before entering the
-        // synchronous SQLite transaction.
+        // synchronous SQLite transaction. Any backend failure aborts before
+        // touching SQLite or `self.loaded`.
         let mut fetched: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         let mut local_types_rows: Vec<(String, String, i64, String)> = Vec::new();
         for tbl in &to_load {
             match tbl.as_str() {
                 "functions" => {
-                    fetched.insert(tbl.clone(), cmdj_array(backend, "aflj").await);
+                    fetched.insert(
+                        tbl.clone(),
+                        cmdj_array(backend, "aflj", Some(FUNCTIONS_FIELDS), cancel).await?,
+                    );
                 }
                 "strings" => {
-                    let mut arr = cmdj_array(backend, "izj").await;
+                    let mut arr = cmdj_array(backend, "izj", Some(STRINGS_FIELDS), cancel).await?;
                     if arr.is_empty() {
-                        arr = cmdj_array(backend, "izzj").await;
+                        arr = cmdj_array(backend, "izzj", Some(STRINGS_FIELDS), cancel).await?;
                     }
                     fetched.insert(tbl.clone(), arr);
                 }
                 "imports" => {
-                    fetched.insert(tbl.clone(), cmdj_array(backend, "iij").await);
+                    fetched.insert(
+                        tbl.clone(),
+                        cmdj_array(backend, "iij", Some(IMPORTS_FIELDS), cancel).await?,
+                    );
                 }
                 "exports" => {
-                    fetched.insert(tbl.clone(), cmdj_array(backend, "iEj").await);
+                    fetched.insert(
+                        tbl.clone(),
+                        cmdj_array(backend, "iEj", Some(EXPORTS_FIELDS), cancel).await?,
+                    );
                 }
                 "sections" => {
-                    fetched.insert(tbl.clone(), cmdj_array(backend, "iSj").await);
+                    fetched.insert(
+                        tbl.clone(),
+                        cmdj_array(backend, "iSj", Some(SECTIONS_FIELDS), cancel).await?,
+                    );
                 }
                 "flags" => {
-                    fetched.insert(tbl.clone(), cmdj_array(backend, "flj").await);
+                    fetched.insert(
+                        tbl.clone(),
+                        cmdj_array(backend, "flj", Some(FLAGS_FIELDS), cancel).await?,
+                    );
                 }
                 "xrefs" => {
-                    fetched.insert(tbl.clone(), cmdj_array(backend, "axlj").await);
+                    fetched.insert(
+                        tbl.clone(),
+                        cmdj_array(backend, "axlj", Some(XREFS_FIELDS), cancel).await?,
+                    );
                 }
                 "comments" => {
-                    fetched.insert(tbl.clone(), cmdj_array(backend, "CClj").await);
+                    fetched.insert(
+                        tbl.clone(),
+                        cmdj_array(backend, "CClj", Some(COMMENTS_FIELDS), cancel).await?,
+                    );
                 }
                 "entries" => {
-                    fetched.insert(tbl.clone(), cmdj_array(backend, "iej").await);
+                    fetched.insert(
+                        tbl.clone(),
+                        cmdj_array(backend, "iej", Some(ENTRIES_FIELDS), cancel).await?,
+                    );
                 }
                 "local_types" => {
-                    local_types_rows = collect_local_types(backend).await;
+                    local_types_rows = collect_local_types(backend, cancel).await?;
                 }
                 _ => {}
             }
@@ -422,13 +488,14 @@ impl SqliteMirror {
             .transaction()
             .map_err(|e| RizinError::Io(format!("sqlite tx failed: {e}")))?;
 
+        let mut new_func_intervals: Option<Vec<(u64, u64, String)>> = None;
         for tbl in &to_load {
             match tbl.as_str() {
                 "functions" => {
                     let rows = fetched.get(tbl).map(Vec::as_slice).unwrap_or(&[]);
                     let mut stmt = tx
                         .prepare(
-                            "INSERT OR REPLACE INTO functions VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                            "INSERT OR REPLACE INTO functions VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                         )
                         .map_err(|e| RizinError::Io(e.to_string()))?;
                     let mut intervals = Vec::with_capacity(rows.len());
@@ -445,7 +512,7 @@ impl SqliteMirror {
                         if eff > 0 {
                             intervals.push((addr, addr.saturating_add(eff), name.to_string()));
                         }
-                        let _ = stmt.execute(params![
+                        stmt.execute(params![
                             addr as i64,
                             name,
                             size as i64,
@@ -458,10 +525,12 @@ impl SqliteMirror {
                             val_i64(f.get("nlocals")),
                             val_str(f.get("signature")),
                             val_str(f.get("calltype")),
-                        ]);
+                            val_bool_i64(f.get("is-lib").or_else(|| f.get("is_lib"))),
+                        ])
+                        .map_err(|e| RizinError::Io(e.to_string()))?;
                     }
                     intervals.sort_by_key(|(s, _, _)| *s);
-                    self.func_intervals = intervals;
+                    new_func_intervals = Some(intervals);
                 }
                 "strings" => {
                     let rows = fetched.get(tbl).map(Vec::as_slice).unwrap_or(&[]);
@@ -471,7 +540,7 @@ impl SqliteMirror {
                         )
                         .map_err(|e| RizinError::Io(e.to_string()))?;
                     for s in rows {
-                        let _ = stmt.execute(params![
+                        stmt.execute(params![
                             val_u64(s.get("vaddr")) as i64,
                             val_u64(s.get("paddr")) as i64,
                             val_i64(s.get("length")),
@@ -479,7 +548,8 @@ impl SqliteMirror {
                             val_str(s.get("section")),
                             val_str(s.get("type")),
                             val_str(s.get("string").or_else(|| s.get("value"))),
-                        ]);
+                        ])
+                        .map_err(|e| RizinError::Io(e.to_string()))?;
                     }
                 }
                 "imports" => {
@@ -488,14 +558,15 @@ impl SqliteMirror {
                         .prepare("INSERT INTO imports VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
                         .map_err(|e| RizinError::Io(e.to_string()))?;
                     for i in rows {
-                        let _ = stmt.execute(params![
+                        stmt.execute(params![
                             val_i64(i.get("ordinal")),
                             val_str(i.get("name")),
                             val_str(i.get("libname")),
                             val_str(i.get("bind")),
                             val_str(i.get("type")),
                             val_u64(i.get("plt")) as i64,
-                        ]);
+                        ])
+                        .map_err(|e| RizinError::Io(e.to_string()))?;
                     }
                 }
                 "exports" => {
@@ -504,13 +575,14 @@ impl SqliteMirror {
                         .prepare("INSERT INTO exports VALUES (?1, ?2, ?3, ?4, ?5)")
                         .map_err(|e| RizinError::Io(e.to_string()))?;
                     for e in rows {
-                        let _ = stmt.execute(params![
+                        stmt.execute(params![
                             val_u64(e.get("vaddr")) as i64,
                             val_u64(e.get("paddr")) as i64,
                             val_str(e.get("name")),
                             val_str(e.get("type")),
                             val_i64(e.get("size")),
-                        ]);
+                        ])
+                        .map_err(|e| RizinError::Io(e.to_string()))?;
                     }
                 }
                 "sections" => {
@@ -520,7 +592,7 @@ impl SqliteMirror {
                         .map_err(|e| RizinError::Io(e.to_string()))?;
                     for sec in rows {
                         let entropy = sec.get("entropy").and_then(Value::as_f64).unwrap_or(0.0);
-                        let _ = stmt.execute(params![
+                        stmt.execute(params![
                             val_str(sec.get("name")),
                             val_u64(sec.get("vaddr")) as i64,
                             val_u64(sec.get("paddr")) as i64,
@@ -528,7 +600,8 @@ impl SqliteMirror {
                             val_i64(sec.get("vsize")),
                             val_str(sec.get("perm")),
                             entropy,
-                        ]);
+                        ])
+                        .map_err(|e| RizinError::Io(e.to_string()))?;
                     }
                 }
                 "flags" => {
@@ -537,30 +610,35 @@ impl SqliteMirror {
                         .prepare("INSERT INTO flags VALUES (?1, ?2, ?3)")
                         .map_err(|e| RizinError::Io(e.to_string()))?;
                     for fl in rows {
-                        let _ = stmt.execute(params![
+                        stmt.execute(params![
                             val_str(fl.get("name")),
                             val_u64(fl.get("offset")) as i64,
                             val_i64(fl.get("size")),
-                        ]);
+                        ])
+                        .map_err(|e| RizinError::Io(e.to_string()))?;
                     }
                 }
                 "xrefs" => {
                     let rows = fetched.get(tbl).map(Vec::as_slice).unwrap_or(&[]);
+                    let intervals = new_func_intervals
+                        .as_deref()
+                        .unwrap_or(&self.func_intervals);
                     let mut stmt = tx
                         .prepare("INSERT INTO xrefs VALUES (?1, ?2, ?3, ?4, ?5)")
                         .map_err(|e| RizinError::Io(e.to_string()))?;
                     for xr in rows {
                         let from = val_u64(xr.get("from"));
                         let to = val_u64(xr.get("to"));
-                        let from_fn = lookup_containing_function(from, &self.func_intervals)
-                            .map(|(ea, _)| ea as i64);
-                        let _ = stmt.execute(params![
+                        let from_fn =
+                            lookup_containing_function(from, intervals).map(|(ea, _)| ea as i64);
+                        stmt.execute(params![
                             from as i64,
                             to as i64,
                             val_str(xr.get("type")),
                             val_str(xr.get("opcode")),
                             from_fn,
-                        ]);
+                        ])
+                        .map_err(|e| RizinError::Io(e.to_string()))?;
                     }
                 }
                 "comments" => {
@@ -569,14 +647,15 @@ impl SqliteMirror {
                         .prepare("INSERT OR REPLACE INTO comments VALUES (?1, ?2)")
                         .map_err(|e| RizinError::Io(e.to_string()))?;
                     for c in rows {
-                        let _ = stmt.execute(params![
+                        stmt.execute(params![
                             val_u64(c.get("offset").or_else(|| c.get("addr"))) as i64,
                             val_str(
                                 c.get("name")
                                     .or_else(|| c.get("text"))
                                     .or_else(|| c.get("comment")),
                             ),
-                        ]);
+                        ])
+                        .map_err(|e| RizinError::Io(e.to_string()))?;
                     }
                 }
                 "entries" => {
@@ -587,7 +666,7 @@ impl SqliteMirror {
                         )
                         .map_err(|e| RizinError::Io(e.to_string()))?;
                     for en in rows {
-                        let _ = stmt.execute(params![
+                        stmt.execute(params![
                             val_u64(en.get("vaddr")) as i64,
                             val_u64(en.get("paddr")) as i64,
                             val_u64(en.get("baddr")) as i64,
@@ -595,7 +674,8 @@ impl SqliteMirror {
                             val_u64(en.get("hvaddr")) as i64,
                             val_u64(en.get("haddr")) as i64,
                             val_str(en.get("type")),
-                        ]);
+                        ])
+                        .map_err(|e| RizinError::Io(e.to_string()))?;
                     }
                 }
                 "local_types" => {
@@ -603,16 +683,22 @@ impl SqliteMirror {
                         .prepare("INSERT OR REPLACE INTO local_types VALUES (?1, ?2, ?3, ?4)")
                         .map_err(|e| RizinError::Io(e.to_string()))?;
                     for (name, kind, size, defn) in &local_types_rows {
-                        let _ = stmt.execute(params![name, kind, size, defn]);
+                        stmt.execute(params![name, kind, size, defn])
+                            .map_err(|e| RizinError::Io(e.to_string()))?;
                     }
                 }
                 _ => {}
             }
-            self.loaded.insert(tbl.clone());
         }
 
         tx.commit()
             .map_err(|e| RizinError::Io(format!("sqlite commit failed: {e}")))?;
+        if let Some(intervals) = new_func_intervals {
+            self.func_intervals = intervals;
+        }
+        for tbl in to_load {
+            self.loaded.insert(tbl);
+        }
         Ok(())
     }
 }
@@ -623,16 +709,47 @@ impl Drop for SqliteMirror {
     }
 }
 
-async fn cmdj_array(backend: &Backend, cmd: &str) -> Vec<Value> {
-    match backend.cmdj(cmd).await {
-        Ok(Value::Array(arr)) => arr,
-        _ => Vec::new(),
+fn classify_cmdj_array_result(
+    res: Result<Value, RizinError>,
+    backend_alive: bool,
+) -> Result<Vec<Value>, RizinError> {
+    match res {
+        Ok(Value::Array(arr)) => Ok(arr),
+        // Some Rizin commands emit `null` or `{}` when a table is empty on raw targets.
+        Ok(_) => Ok(Vec::new()),
+        Err(RizinError::EmptyJson { .. })
+        | Err(RizinError::CommandFailed {
+            status: CmdStatus::Error | CmdStatus::Failed,
+            ..
+        }) => {
+            if !backend_alive {
+                Err(RizinError::SessionClosed)
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        // Propagate timeouts, cancellations, transport/frame-limit I/O errors,
+        // dead sessions, truncated JSON, and unknown command failures.
+        Err(e) => Err(e),
     }
 }
 
-async fn collect_local_types(backend: &Backend) -> Vec<(String, String, i64, String)> {
+async fn cmdj_array(
+    backend: &Backend,
+    cmd: &str,
+    fields: Option<&[&str]>,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<Value>, RizinError> {
+    let res = backend.cmdj_projected_streamed(cmd, fields, cancel).await;
+    classify_cmdj_array_result(res, backend.is_alive())
+}
+
+async fn collect_local_types(
+    backend: &Backend,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<(String, String, i64, String)>, RizinError> {
     let mut by_name: BTreeMap<String, (String, i64, String)> = BTreeMap::new();
-    for item in cmdj_array(backend, "tj").await {
+    for item in cmdj_array(backend, "tj", None, cancel).await? {
         let name = val_str(item.get("type").or_else(|| item.get("name"))).trim();
         if name.is_empty() {
             continue;
@@ -650,7 +767,7 @@ async fn collect_local_types(backend: &Backend) -> Vec<(String, String, i64, Str
         ("tuj", "union"),
         ("ttj", "typedef"),
     ] {
-        for item in cmdj_array(backend, cmd).await {
+        for item in cmdj_array(backend, cmd, None, cancel).await? {
             let name = val_str(item.get("name")).trim();
             if name.is_empty() {
                 continue;
@@ -665,10 +782,18 @@ async fn collect_local_types(backend: &Backend) -> Vec<(String, String, i64, Str
             by_name.insert(name.to_string(), (kind.to_string(), prev_size, defn));
         }
     }
-    by_name
+    Ok(by_name
         .into_iter()
         .map(|(n, (k, sz, d))| (n, k, sz, d))
-        .collect()
+        .collect())
+}
+
+fn val_bool_i64(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Bool(b)) => i64::from(*b),
+        Some(Value::Number(n)) => i64::from(n.as_i64().unwrap_or(0) != 0),
+        _ => 0,
+    }
 }
 
 fn val_u64(v: Option<&Value>) -> u64 {
@@ -1039,16 +1164,114 @@ fn is_unary_predecessor(prev: Option<&SigItem>) -> bool {
     false
 }
 
+fn strip_outer_parens(mut expr: &[SigItem]) -> &[SigItem] {
+    while expr.len() >= 2
+        && expr
+            .first()
+            .is_some_and(|t| t.kind == TokKind::Punct && t.text == "(")
+        && expr
+            .last()
+            .is_some_and(|t| t.kind == TokKind::Punct && t.text == ")")
+    {
+        let mut depth = 0usize;
+        let mut wraps_all = true;
+        for (i, t) in expr.iter().enumerate() {
+            if t.kind == TokKind::Punct && t.text == "(" {
+                depth += 1;
+            } else if t.kind == TokKind::Punct && t.text == ")" {
+                depth -= 1;
+                if depth == 0 && i + 1 < expr.len() {
+                    wraps_all = false;
+                    break;
+                }
+            }
+        }
+        if wraps_all && depth == 0 {
+            expr = &expr[1..expr.len() - 1];
+        } else {
+            break;
+        }
+    }
+    expr
+}
+
+fn extract_u64_const(expr: &[SigItem]) -> Option<u64> {
+    let inner = strip_outer_parens(expr);
+    if inner.len() == 1 {
+        inner[0].u64_val
+    } else {
+        None
+    }
+}
+
+fn is_addr_ident(it: &SigItem) -> bool {
+    match it.kind {
+        TokKind::Ident => {
+            let lo = it.text.to_ascii_lowercase();
+            HEX_ADDR_COLUMNS.contains(&lo.as_str())
+        }
+        TokKind::QIdent if it.text.len() >= 2 => {
+            let lo = it.text[1..it.text.len() - 1].to_ascii_lowercase();
+            HEX_ADDR_COLUMNS.contains(&lo.as_str())
+        }
+        _ => false,
+    }
+}
+
 fn is_addr_expr(expr: &[SigItem]) -> bool {
-    // Check last identifier in expression (e.g. `f.addr` -> `addr`).
-    if let Some(last) = expr.last() {
+    let inner = strip_outer_parens(expr);
+    if let Some(last) = inner.last() {
         if last.is_u64_lit {
             return true;
         }
-        if last.kind == TokKind::Ident {
-            let lo = last.text.to_ascii_lowercase();
-            return HEX_ADDR_COLUMNS.contains(&lo.as_str());
+        if is_addr_ident(last) {
+            return true;
         }
+    }
+    // Also recognize grouped/arithmetic expressions over address columns or
+    // high-bit u64 literals (e.g. `(addr + 0x10)` or `COALESCE(f.addr, 0)`),
+    // while ignoring arguments of non-value-preserving functions like `COUNT(addr)`.
+    let mut i = 0;
+    while i < inner.len() {
+        let t = &inner[i];
+        if t.is_u64_lit {
+            return true;
+        }
+        let next_is_dot = inner
+            .get(i + 1)
+            .is_some_and(|n| n.kind == TokKind::Punct && n.text == ".");
+        let next_is_lparen = inner
+            .get(i + 1)
+            .is_some_and(|n| n.kind == TokKind::Punct && n.text == "(");
+        if next_is_lparen && matches!(t.kind, TokKind::Ident | TokKind::QIdent) {
+            let up = t.text.to_ascii_uppercase();
+            if !matches!(
+                up.as_str(),
+                "COALESCE" | "IFNULL" | "NULLIF" | "MIN" | "MAX"
+            ) {
+                let mut depth = 0usize;
+                i += 1;
+                while i < inner.len() {
+                    if inner[i].kind == TokKind::Punct && inner[i].text == "(" {
+                        depth += 1;
+                    } else if inner[i].kind == TokKind::Punct && inner[i].text == ")" {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if !next_is_dot && !next_is_lparen && is_addr_ident(t) {
+            return true;
+        }
+        i += 1;
     }
     false
 }
@@ -1064,7 +1287,22 @@ fn join_sig_items(items: &[SigItem]) -> String {
                     && matches!(prev.kind, TokKind::Ident | TokKind::QIdent)
                     && !matches!(
                         prev.text.to_ascii_uppercase().as_str(),
-                        "WHERE" | "AND" | "OR" | "NOT" | "IN" | "ON" | "HAVING" | "BETWEEN" | "AS"
+                        "WHERE"
+                            | "AND"
+                            | "OR"
+                            | "NOT"
+                            | "IN"
+                            | "ON"
+                            | "HAVING"
+                            | "BETWEEN"
+                            | "AS"
+                            | "SELECT"
+                            | "WHEN"
+                            | "THEN"
+                            | "ELSE"
+                            | "CASE"
+                            | "FROM"
+                            | "JOIN"
                     ));
             if !no_space {
                 out.push(' ');
@@ -1164,9 +1402,67 @@ fn is_cmp_boundary(it: &SigItem) -> bool {
     false
 }
 
+fn find_lhs_start(out: &[SigItem]) -> usize {
+    let mut pos = out.len();
+    let mut depth: usize = 0;
+    while pos > 0 {
+        let it = &out[pos - 1];
+        if it.kind == TokKind::Punct && it.text == ")" {
+            depth += 1;
+            pos -= 1;
+            continue;
+        }
+        if it.kind == TokKind::Punct && it.text == "(" {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+            pos -= 1;
+            continue;
+        }
+        if depth == 0 && is_cmp_boundary(it) {
+            break;
+        }
+        pos -= 1;
+    }
+    if depth != 0 {
+        return out.len();
+    }
+    pos
+}
+
+fn find_rhs_end(items: &[SigItem], start: usize) -> usize {
+    let mut pos = start;
+    let mut depth: usize = 0;
+    while pos < items.len() {
+        let it = &items[pos];
+        if it.kind == TokKind::Punct && it.text == "(" {
+            depth += 1;
+            pos += 1;
+            continue;
+        }
+        if it.kind == TokKind::Punct && it.text == ")" {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+            pos += 1;
+            continue;
+        }
+        if depth == 0 && is_cmp_boundary(it) {
+            break;
+        }
+        pos += 1;
+    }
+    if depth != 0 {
+        return start;
+    }
+    pos
+}
+
 /// Normalize `0x...` hex literals to signed-64 SQLite integer literals and
-/// rewrite `<`, `<=`, `>`, `>=`, and `BETWEEN` on address columns / hex
-/// literals to unsigned 64-bit semantics.
+/// rewrite `<`, `<=`, `>`, `>=`, and `BETWEEN` on address columns / high-bit
+/// hex literals to unsigned 64-bit semantics.
 ///
 /// # Errors
 /// Returns [`RizinError::InvalidArgument`] for integer literals overflowing
@@ -1243,11 +1539,12 @@ pub fn rewrite_sql_hex_and_u64(stmt: &str) -> Result<String, RizinError> {
                 }
             })?;
             let sv = v as i64;
+            let high = v > i64::MAX as u64;
             items.push(SigItem {
                 kind: TokKind::Num,
                 text: sv.to_string(),
                 u64_val: Some(v),
-                is_u64_lit: true,
+                is_u64_lit: high,
             });
             i += 1;
             continue;
@@ -1280,8 +1577,9 @@ pub fn rewrite_sql_hex_and_u64(stmt: &str) -> Result<String, RizinError> {
         i += 1;
     }
 
-    // Rewrite simple `<`, `<=`, `>`, `>=` and `BETWEEN` over address expressions
-    // or unsigned-64 literals into unsigned 64-bit SQLite expressions.
+    // Rewrite `<`, `<=`, `>`, `>=` and `BETWEEN` over address expressions
+    // (including parenthesized expressions) or high-bit u64 literals into
+    // unsigned 64-bit SQLite expressions.
     let mut out: Vec<SigItem> = Vec::with_capacity(items.len());
     let mut idx = 0;
     while idx < items.len() {
@@ -1291,22 +1589,15 @@ pub fn rewrite_sql_hex_and_u64(stmt: &str) -> Result<String, RizinError> {
         let is_between = cur.kind == TokKind::Ident && cur.text.eq_ignore_ascii_case("BETWEEN");
 
         if is_ord && !out.is_empty() {
-            // Pull simple LHS slice from `out` back to last boundary.
-            let mut lhs_start = out.len();
-            while lhs_start > 0 && !is_cmp_boundary(&out[lhs_start - 1]) {
-                lhs_start -= 1;
-            }
-            let mut rhs_end = idx + 1;
-            while rhs_end < items.len() && !is_cmp_boundary(&items[rhs_end]) {
-                rhs_end += 1;
-            }
+            let lhs_start = find_lhs_start(&out);
+            let rhs_end = find_rhs_end(&items, idx + 1);
             let lhs = &out[lhs_start..];
             let rhs = &items[idx + 1..rhs_end];
             if !lhs.is_empty() && !rhs.is_empty() && (is_addr_expr(lhs) || is_addr_expr(rhs)) {
                 let lhs_sql = join_sig_items(lhs);
                 let rhs_sql = join_sig_items(rhs);
-                let lhs_c = if lhs.len() == 1 { lhs[0].u64_val } else { None };
-                let rhs_c = if rhs.len() == 1 { rhs[0].u64_val } else { None };
+                let lhs_c = extract_u64_const(lhs);
+                let rhs_c = extract_u64_const(rhs);
                 let rewritten = emit_u64_cmp(&cur.text, &lhs_sql, lhs_c, &rhs_sql, rhs_c);
                 out.truncate(lhs_start);
                 out.push(SigItem {
@@ -1319,22 +1610,13 @@ pub fn rewrite_sql_hex_and_u64(stmt: &str) -> Result<String, RizinError> {
                 continue;
             }
         } else if is_between && !out.is_empty() {
-            let mut lhs_start = out.len();
-            while lhs_start > 0 && !is_cmp_boundary(&out[lhs_start - 1]) {
-                lhs_start -= 1;
-            }
-            let mut lo_end = idx + 1;
-            while lo_end < items.len() && !is_cmp_boundary(&items[lo_end]) {
-                lo_end += 1;
-            }
+            let lhs_start = find_lhs_start(&out);
+            let lo_end = find_rhs_end(&items, idx + 1);
             if lo_end < items.len()
                 && items[lo_end].kind == TokKind::Ident
                 && items[lo_end].text.eq_ignore_ascii_case("AND")
             {
-                let mut hi_end = lo_end + 1;
-                while hi_end < items.len() && !is_cmp_boundary(&items[hi_end]) {
-                    hi_end += 1;
-                }
+                let hi_end = find_rhs_end(&items, lo_end + 1);
                 let lhs = &out[lhs_start..];
                 let lo = &items[idx + 1..lo_end];
                 let hi = &items[lo_end + 1..hi_end];
@@ -1346,9 +1628,9 @@ pub fn rewrite_sql_hex_and_u64(stmt: &str) -> Result<String, RizinError> {
                     let lhs_sql = join_sig_items(lhs);
                     let lo_sql = join_sig_items(lo);
                     let hi_sql = join_sig_items(hi);
-                    let lhs_c = if lhs.len() == 1 { lhs[0].u64_val } else { None };
-                    let lo_c = if lo.len() == 1 { lo[0].u64_val } else { None };
-                    let hi_c = if hi.len() == 1 { hi[0].u64_val } else { None };
+                    let lhs_c = extract_u64_const(lhs);
+                    let lo_c = extract_u64_const(lo);
+                    let hi_c = extract_u64_const(hi);
                     let ge = emit_u64_cmp(">=", &lhs_sql, lhs_c, &lo_sql, lo_c);
                     let le = emit_u64_cmp("<=", &lhs_sql, lhs_c, &hi_sql, hi_c);
                     out.truncate(lhs_start);
@@ -1592,12 +1874,12 @@ mod tests {
         let conn = Connection::open(mirror.path()).unwrap();
         conn.execute_batch(SCHEMA_SQL).unwrap();
         conn.execute(
-            "INSERT INTO functions VALUES (?1, 'user_fn', 64, 64, 2, 1, 1, 10, 0, 0, '', '')",
+            "INSERT INTO functions VALUES (?1, 'user_fn', 64, 64, 2, 1, 1, 10, 0, 0, '', '', 0)",
             params![0x0040_1000u64 as i64],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO functions VALUES (?1, 'kernel_fn', 128, 128, 4, 3, 2, 20, 0, 0, '', '')",
+            "INSERT INTO functions VALUES (?1, 'kernel_fn', 128, 128, 4, 3, 2, 20, 0, 0, '', '', 1)",
             params![0xffff_8000_0000_1000u64 as i64],
         )
         .unwrap();
@@ -1616,11 +1898,66 @@ mod tests {
         assert_eq!(res["rows"][0][0], "0xffff800000001000");
         assert_eq!(res["rows"][0][1], "kernel_fn");
 
-        // BETWEEN with high kernel range.
+        // Parenthesized high-bit comparison MUST rewrite cleanly too.
+        let res_paren = run_readonly_queries(
+            mirror.path(),
+            &["SELECT name FROM functions WHERE (addr) > 0x8000000000000000".into()],
+            50,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_paren["row_count"], 1);
+        assert_eq!(res_paren["rows"][0][0], "kernel_fn");
+
+        // `is_lib` column filters FLIRT library functions cleanly in base table & views.
+        let non_lib = run_readonly_queries(
+            mirror.path(),
+            &["SELECT name, is_lib FROM v_function_hotspots WHERE is_lib = 0".into()],
+            50,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(non_lib["row_count"], 1);
+        assert_eq!(non_lib["rows"][0][0], "user_fn");
+        assert_eq!(non_lib["rows"][0][1], 0);
+
+        // Small hex literals on signed columns MUST stay signed (never treat -5 > 0x10 as true).
+        let signed_cmp = run_readonly_queries(
+            mirror.path(),
+            &[
+                "WITH t(delta) AS (VALUES (-5), (0), (16), (32)) SELECT delta FROM t WHERE delta > 0x10 ORDER BY delta"
+                    .into(),
+            ],
+            50,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(signed_cmp["row_count"], 1);
+        assert_eq!(signed_cmp["rows"][0][0], 32);
+
+        let signed_between = run_readonly_queries(
+            mirror.path(),
+            &[
+                "WITH t(delta) AS (VALUES (-32), (-5), (16), (32)) SELECT delta FROM t WHERE (delta) BETWEEN -0x10 AND 0x10 ORDER BY delta"
+                    .into(),
+            ],
+            50,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(signed_between["row_count"], 2);
+        assert_eq!(signed_between["rows"][0][0], -5);
+        assert_eq!(signed_between["rows"][1][0], 16);
+
+        // BETWEEN with high kernel range (including parenthesized bounds).
         let res2 = run_readonly_queries(
             mirror.path(),
             &[
-                "SELECT name FROM functions WHERE addr BETWEEN 0xffff800000000000 AND 0xffff800000002000"
+                "SELECT name FROM functions WHERE (addr) BETWEEN (0xffff800000000000) AND (0xffff800000002000)"
                     .into(),
             ],
             50,
@@ -1727,5 +2064,140 @@ mod tests {
         assert_eq!(res["rows"][1][2], 1);
         assert_eq!(res["rows"][2][1], "worker");
         assert_eq!(res["rows"][2][2], 2);
+    }
+
+    #[test]
+    fn classify_cmdj_array_result_propagates_backend_errors() {
+        // Legitimate empty/absent metadata succeeds only while backend is alive.
+        assert!(
+            classify_cmdj_array_result(
+                Err(RizinError::EmptyJson {
+                    cmd: "CClj".into(),
+                    detail: String::new(),
+                }),
+                true,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(matches!(
+            classify_cmdj_array_result(
+                Err(RizinError::EmptyJson {
+                    cmd: "CClj".into(),
+                    detail: String::new(),
+                }),
+                false,
+            ),
+            Err(RizinError::SessionClosed)
+        ));
+
+        // Timeouts, cancellations, I/O/frame-limit, dead sessions, and JSON errors MUST propagate.
+        assert!(matches!(
+            classify_cmdj_array_result(
+                Err(RizinError::CommandTimeout {
+                    cmd: "aflj".into(),
+                    secs: 30,
+                }),
+                true,
+            ),
+            Err(RizinError::CommandTimeout { .. })
+        ));
+        assert!(matches!(
+            classify_cmdj_array_result(Err(RizinError::Cancelled { cmd: "aflj".into() }), true,),
+            Err(RizinError::Cancelled { .. })
+        ));
+        assert!(matches!(
+            classify_cmdj_array_result(
+                Err(RizinError::Io("Content-Length out of bounds".into())),
+                true,
+            ),
+            Err(RizinError::Io(_))
+        ));
+        assert!(matches!(
+            classify_cmdj_array_result(Err(RizinError::SessionClosed), false),
+            Err(RizinError::SessionClosed)
+        ));
+        assert!(matches!(
+            classify_cmdj_array_result(Err(RizinError::WorkerGone), false),
+            Err(RizinError::WorkerGone)
+        ));
+    }
+
+    #[test]
+    fn rewrite_sql_small_hex_not_rewritten_and_parens_supported() {
+        let small = rewrite_sql_hex_and_u64("SELECT * FROM t WHERE delta > 0x10").unwrap();
+        assert_eq!(small, "SELECT * FROM t WHERE delta > 16");
+
+        let paren_small = rewrite_sql_hex_and_u64("SELECT * FROM t WHERE (delta) > 0x10").unwrap();
+        assert_eq!(paren_small, "SELECT * FROM t WHERE (delta) > 16");
+
+        let paren_high =
+            rewrite_sql_hex_and_u64("SELECT * FROM functions WHERE (addr) > 0x8000000000000000")
+                .unwrap();
+        assert!(
+            paren_high.contains("< 0 AND") && paren_high.contains("-9223372036854775808"),
+            "{paren_high}"
+        );
+
+        let count_small =
+            rewrite_sql_hex_and_u64("SELECT COUNT(addr) FROM functions HAVING COUNT(addr) > 0x10")
+                .unwrap();
+        assert_eq!(
+            count_small,
+            "SELECT COUNT(addr) FROM functions HAVING COUNT(addr) > 16"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sync_tables_propagates_eof_and_leaves_table_unloaded() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rizin-mcp-mock-eof-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake_rizin.sh");
+        // Emits startup NUL, answers `_sj` probe with valid JSON + NUL, then exits
+        // (simulating backend crash/EOF on `aflj`).
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '\\0'\nread -r _cmd\nprintf '{\"status\":\"OK\"}\\0'\nread -r _cmd\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pipe = crate::pipe::RizinPipe::spawn(
+            script.to_str().unwrap(),
+            None,
+            &[],
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("spawn mock pipe");
+        let backend = Backend::Pipe(pipe);
+        let mut mirror = SqliteMirror::create(0).unwrap();
+        let needed: BTreeSet<String> = ["functions".to_string()].into_iter().collect();
+
+        let err = mirror
+            .sync_tables(&backend, 0, false, &needed, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RizinError::Io(_) | RizinError::SessionClosed),
+            "expected backend I/O error, got {err:?}"
+        );
+        assert!(
+            !mirror.loaded.contains("functions"),
+            "failed table must NOT be marked loaded"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
