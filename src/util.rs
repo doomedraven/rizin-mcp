@@ -1134,6 +1134,49 @@ fn resolve_line_window(
     (start_1 - 1, end_1)
 }
 
+/// Format precomputed `pdgj` v1 `lines` entries (`[{"line": n, "offset": addr|null, "text": "..."}]`),
+/// optionally slicing 1-based inclusive `[start_line, end_line]` and prefixing
+/// lines with `[L:<n>][0x<addr>]| ` or `[L:<n>]| ` without rescanning `code`
+/// bytes and `annotations`.
+///
+/// Returns `(rendered_text, total_lines, returned_start_line, returned_end_line)`.
+pub fn format_decompile_v1_lines(
+    lines: &[serde_json::Value],
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    include_prefix: bool,
+) -> (String, usize, usize, usize) {
+    let total = lines.len();
+    let (s_idx, e_idx) = resolve_line_window(total, start_line, end_line);
+    if s_idx >= e_idx {
+        return (String::new(), total, 0, 0);
+    }
+
+    let mut out = String::new();
+    for (idx, entry) in lines.iter().enumerate().take(e_idx).skip(s_idx) {
+        let line_no = entry
+            .get("line")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(idx + 1);
+        let text = entry
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if include_prefix {
+            if let Some(addr) = entry.get("offset").and_then(serde_json::Value::as_u64) {
+                let _ = writeln!(out, "[L:{line_no}][0x{addr:x}]| {text}");
+            } else {
+                let _ = writeln!(out, "[L:{line_no}]| {text}");
+            }
+        } else {
+            let _ = writeln!(out, "{text}");
+        }
+    }
+    (out, total, s_idx + 1, e_idx)
+}
+
 /// Format annotated `pdgj` code (`{"code": ..., "annotations": [...]}`),
 /// optionally slicing 1-based inclusive `[start_line, end_line]` and prefixing
 /// lines with `[L:<n>][0x<addr>]| ` (preserving absolute line numbers).
@@ -1882,6 +1925,16 @@ mod tests {
             "{rendered2}"
         );
         assert!(rendered2.contains("[L:2]|     return 42;\n"), "{rendered2}");
+
+        let v1_lines = vec![
+            serde_json::json!({ "line": 1, "offset": 0x401000u64, "text": "int main(void) {" }),
+            serde_json::json!({ "line": 2, "offset": 0x401010u64, "text": "    return 42;" }),
+            serde_json::json!({ "line": 3, "offset": serde_json::Value::Null, "text": "}" }),
+        ];
+        let (v1_out, v1_total, v1_s, v1_e) =
+            format_decompile_v1_lines(&v1_lines, Some(2), Some(3), true);
+        assert_eq!((v1_total, v1_s, v1_e), (3, 2, 3));
+        assert_eq!(v1_out, "[L:2][0x401010]|     return 42;\n[L:3]| }\n");
     }
 
     proptest! {

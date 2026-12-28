@@ -18,17 +18,18 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use rmcp::{prompt, prompt_handler, prompt_router, tool, tool_handler, tool_router};
 use serde_json::{Value, json};
 
+use crate::backend::PagedCmdj;
 use crate::config::{OutputFormat, ServerConfig, ToolProfile};
 use crate::error::{IntoMcp, RizinError};
-use crate::output::{Page, paginate, truncate_text};
+use crate::output::{Page, paginate, paginate_slice, truncate_text};
 use crate::params::*;
 use crate::session::{AnalysisLevel, CachedDecompile, OpenOptions, SessionManager};
 use crate::status::CmdStatus;
 use crate::util::{
     CRYPTO_CONSTANT_PATTERNS, at_suffix, check_decompile_cfg_guard, clamp_count,
     contains_project_load, extract_io_map_ranges, extract_single_pdg_target, filter_script_line,
-    format_decompile_annotated, format_decompile_lines, format_disasm_ops_text,
-    format_hexdump_text, format_search_memory_text, gadget_matches_exactly,
+    format_decompile_annotated, format_decompile_lines, format_decompile_v1_lines,
+    format_disasm_ops_text, format_hexdump_text, format_search_memory_text, gadget_matches_exactly,
     is_mutating_raw_command, lookup_containing_function, parse_address_u64, parse_hex_bytes,
     parse_instructions, parse_rop_query, quote_arg, scan_xor_single_byte, search_command_tree,
     strip_rz_ghidra_warnings, to_hex, validate_algo, validate_contained_path, validate_flag_name,
@@ -306,6 +307,45 @@ impl RizinServer {
         }
     }
 
+    /// Run a JSON listing command using server-side RPC `offset`/`limit`
+    /// pagination and `rizin.chunk` streaming when supported, preserving the
+    /// exact [`Self::listing`] envelope and byte ceiling.
+    async fn listing_cmdj(
+        &self,
+        cmd: &str,
+        p: &PageParams,
+        sanitize_max_chars: Option<usize>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let page = self.page(p);
+        match self.manager.cmdj_paged(cmd, page).await.mcp()? {
+            PagedCmdj::Paged {
+                mut items,
+                total,
+                offset,
+            } => {
+                if let Some(max_chars) = sanitize_max_chars {
+                    let val = self.maybe_sanitize_json(Value::Array(items), max_chars);
+                    items = match val {
+                        Value::Array(a) => a,
+                        _ => Vec::new(),
+                    };
+                }
+                Ok(structured_result(paginate_slice(
+                    items,
+                    total,
+                    offset,
+                    self.manager.effective_max_output_bytes(),
+                )))
+            }
+            PagedCmdj::Full(mut val) => {
+                if let Some(max_chars) = sanitize_max_chars {
+                    val = self.maybe_sanitize_json(val, max_chars);
+                }
+                Ok(self.listing(val, p))
+            }
+        }
+    }
+
     /// The page requested by `p`, with the configured default limit.
     fn page(&self, p: &PageParams) -> Page {
         let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
@@ -572,9 +612,9 @@ impl RizinServer {
         };
 
         // Only a missing plugin (or an empty result) moves on to the next
-        // engine: an engine that ran and failed (e.g. no function there) would
-        // fail the same way in the next one, and a timeout or dead session
-        // must not be retried.
+        // engine: an engine that ran and failed (e.g. no function there,
+        // guardrail, interrupt, or error diagnostic) would fail the same way
+        // in the next one, and a timeout or dead session must not be retried.
         let mut skipped = serde_json::Map::new();
         for (engine, cmd) in candidates {
             let out = self.manager.exec(&cmd).await.mcp()?;
@@ -583,16 +623,14 @@ impl RizinServer {
                     return Ok((engine, out.output, skipped));
                 }
                 // A pipe to Rizin before 0.10 sees a failure only as no output
-                // and an error message.
-                Ok(out) if out.messages.iter().any(|m| m.starts_with("ERROR")) => {
-                    return Err(RizinError::CommandFailed {
-                        cmd,
-                        status: out.status,
-                        detail: out.detail(),
+                // and an error message, and rz-ghidra prints guardrail/error
+                // lines to stderr with status OK.
+                Ok(out) => {
+                    if let Some(err) =
+                        classify_decompiler_messages(&cmd, engine, out.status, &out.messages)
+                    {
+                        return Err(err);
                     }
-                    .to_error_data());
-                }
-                Ok(_) => {
                     skipped.insert(engine.to_string(), json!("no output"));
                 }
                 Err(RizinError::CommandFailed {
@@ -615,13 +653,31 @@ impl RizinServer {
         Err(RizinError::NotPermitted(hint.into()).to_error_data())
     }
 
-    /// The flag name at `addr` (`fd`: the nearest flag and an offset).
-    async fn name_at(&self, addr: u64) -> String {
-        self.manager
-            .cmd(&format!("fd @ 0x{addr:x}"))
-            .await
-            .map(|n| n.trim().to_string())
-            .unwrap_or_default()
+    /// Resolve flag names (`fd @ 0x...`) for a slice of addresses, batching
+    /// deduplicated lookups into a single RPC `batch` RTT when supported.
+    async fn names_at(&self, addrs: &[u64]) -> Vec<String> {
+        if addrs.is_empty() {
+            return Vec::new();
+        }
+        let mut unique: Vec<u64> = Vec::with_capacity(addrs.len());
+        let mut index: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::with_capacity(addrs.len());
+        for &a in addrs {
+            if let std::collections::hash_map::Entry::Vacant(e) = index.entry(a) {
+                e.insert(unique.len());
+                unique.push(a);
+            }
+        }
+        let cmds: Vec<String> = unique.iter().map(|a| format!("fd @ 0x{a:x}")).collect();
+        let mut resolved = vec![String::new(); unique.len()];
+        if let Ok(outputs) = self.manager.exec_batch(&cmds, false).await {
+            for (slot, out) in resolved.iter_mut().zip(outputs) {
+                if !out.status.is_failure() {
+                    *slot = out.output.trim().to_string();
+                }
+            }
+        }
+        addrs.iter().map(|a| resolved[index[a]].clone()).collect()
     }
 
     /// Guard used by the raw command tools.
@@ -1424,13 +1480,21 @@ impl RizinServer {
         } else if !self.manager.state_for(None).await.mcp()?.open {
             return Err(RizinError::NoFileOpen.to_error_data());
         }
-        let functions = self
+        let functions = match self
             .manager
-            .cmdj("aflj")
+            .cmdj_paged(
+                "aflj",
+                Page {
+                    offset: 0,
+                    limit: Some(1),
+                },
+            )
             .await
-            .ok()
-            .and_then(|v| v.as_array().map(|a| a.len()))
-            .unwrap_or(0);
+        {
+            Ok(PagedCmdj::Paged { total, .. }) => total,
+            Ok(PagedCmdj::Full(v)) => v.as_array().map_or(0, Vec::len),
+            Err(_) => 0,
+        };
         Ok(self.json_result(json!({ "level": level, "functions": functions })))
     }
 
@@ -1827,7 +1891,7 @@ impl RizinServer {
         &self,
         Parameters(p): Parameters<PageParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(self.listing(self.manager.cmdj("irj").await.mcp()?, &p))
+        self.listing_cmdj("irj", &p, None).await
     }
 
     /// Imports (`iij`).
@@ -1839,7 +1903,7 @@ impl RizinServer {
         &self,
         Parameters(p): Parameters<PageParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(self.listing(self.manager.cmdj("iij").await.mcp()?, &p))
+        self.listing_cmdj("iij", &p, None).await
     }
 
     /// Exports (`iEj`).
@@ -1851,8 +1915,7 @@ impl RizinServer {
         &self,
         Parameters(p): Parameters<PageParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let vals = self.maybe_sanitize_json(self.manager.cmdj("iEj").await.mcp()?, 0);
-        Ok(self.listing(vals, &p))
+        self.listing_cmdj("iEj", &p, Some(0)).await
     }
 
     /// Symbols (`isj`).
@@ -1864,8 +1927,7 @@ impl RizinServer {
         &self,
         Parameters(p): Parameters<PageParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let vals = self.maybe_sanitize_json(self.manager.cmdj("isj").await.mcp()?, 0);
-        Ok(self.listing(vals, &p))
+        self.listing_cmdj("isj", &p, Some(0)).await
     }
 
     /// Linked libraries (`ilj`).
@@ -1903,11 +1965,12 @@ impl RizinServer {
         Parameters(p): Parameters<StringsParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let cmd = if p.all.unwrap_or(true) { "izzj" } else { "izj" };
-        let vals = self.maybe_sanitize_json(
-            self.manager.cmdj(cmd).await.mcp()?,
-            crate::anti_llm::DEFAULT_MAX_STRING_CHARS,
-        );
-        Ok(self.listing(vals, &p.page))
+        self.listing_cmdj(
+            cmd,
+            &p.page,
+            Some(crate::anti_llm::DEFAULT_MAX_STRING_CHARS),
+        )
+        .await
     }
 
     /// Flags (`fj`), optionally restricted to one flag space.
@@ -1920,7 +1983,7 @@ impl RizinServer {
         &self,
         Parameters(p): Parameters<FlagsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let flags = match &p.space {
+        match &p.space {
             Some(space) => {
                 let space = validate_location(space).mcp()?;
                 // `fs <space>` would select the space for every later `flj`,
@@ -1932,17 +1995,14 @@ impl RizinServer {
                     .flatten()
                     .any(|s| s.get("name").and_then(Value::as_str) == Some(space.as_str()));
                 if exists {
-                    self.manager
-                        .cmdj(&format!("fss+ {space};flj;fss-"))
+                    self.listing_cmdj(&format!("fss+ {space};flj;fss-"), &p.page, None)
                         .await
-                        .mcp()?
                 } else {
-                    json!([])
+                    Ok(self.listing(json!([]), &p.page))
                 }
             }
-            None => self.manager.cmdj("flj").await.mcp()?,
-        };
-        Ok(self.listing(flags, &p.page))
+            None => self.listing_cmdj("flj", &p.page, None).await,
+        }
     }
 
     /// Flag spaces (`fslj`).
@@ -1968,7 +2028,7 @@ impl RizinServer {
         &self,
         Parameters(p): Parameters<PageParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(self.listing(self.manager.cmdj("aflj").await.mcp()?, &p))
+        self.listing_cmdj("aflj", &p, None).await
     }
 
     /// Aggregate view of a function in one call.
@@ -2008,22 +2068,40 @@ impl RizinServer {
         };
 
         let callee_addrs = refs("callrefs", "CALL");
-        let mut callees = Vec::new();
-        for &to in callee_addrs.iter().take(max_items) {
-            callees.push(json!({ "addr": format!("0x{to:x}"), "name": self.name_at(to).await }));
-        }
+        let callee_slice: Vec<u64> = callee_addrs.iter().copied().take(max_items).collect();
 
         let xrefs = self.manager.cmdj(&format!("axtj @ {addr}")).await.mcp()?;
         let xrefs = xrefs.as_array().cloned().unwrap_or_default();
-        let mut callers = Vec::new();
-        for x in xrefs.iter().take(max_items) {
-            let from = x.get("from").and_then(Value::as_u64).unwrap_or(0);
-            callers.push(json!({
-                "from": format!("0x{from:x}"),
-                "type": x.get("type"),
-                "name": self.name_at(from).await,
-            }));
-        }
+        let caller_slice: Vec<u64> = xrefs
+            .iter()
+            .take(max_items)
+            .map(|x| x.get("from").and_then(Value::as_u64).unwrap_or(0))
+            .collect();
+
+        let mut all_addrs = Vec::with_capacity(callee_slice.len() + caller_slice.len());
+        all_addrs.extend_from_slice(&callee_slice);
+        all_addrs.extend_from_slice(&caller_slice);
+        let all_names = self.names_at(&all_addrs).await;
+        let (callee_names, caller_names) = all_names.split_at(callee_slice.len());
+
+        let callees: Vec<Value> = callee_slice
+            .iter()
+            .zip(callee_names.iter())
+            .map(|(&to, name)| json!({ "addr": format!("0x{to:x}"), "name": name }))
+            .collect();
+
+        let callers: Vec<Value> = xrefs
+            .iter()
+            .take(max_items)
+            .zip(caller_slice.iter().zip(caller_names.iter()))
+            .map(|(x, (&from, name))| {
+                json!({
+                    "from": format!("0x{from:x}"),
+                    "type": x.get("type"),
+                    "name": name,
+                })
+            })
+            .collect();
 
         // Data references into the binary's strings. A reference often points
         // into a string whose tail another string shares, and `ps` would guess
@@ -2537,9 +2615,9 @@ impl RizinServer {
                 }
             }
         }
+        let names = self.names_at(&addrs).await;
         let mut callees = Vec::with_capacity(addrs.len());
-        for a in addrs {
-            let name = self.name_at(a).await;
+        for (a, name) in addrs.into_iter().zip(names) {
             let mut item = json!({ "addr": format!("0x{a:x}") });
             if !name.is_empty() && name != format!("0x{a:x}") {
                 item["name"] = json!(name);
@@ -2549,8 +2627,8 @@ impl RizinServer {
         callees
     }
 
-    async fn enforce_decompile_guard(
-        &self,
+    fn enforce_decompile_guard_from_info(
+        f: &Value,
         suffix: &str,
         which: &str,
         force_decompile: bool,
@@ -2558,15 +2636,6 @@ impl RizinServer {
         if force_decompile || !matches!(which, "auto" | "ghidra") {
             return Ok(());
         }
-        let Ok(Value::Array(arr)) = self
-            .cmdj_optional(&format!("afij{suffix}"), json!([]))
-            .await
-        else {
-            return Ok(());
-        };
-        let Some(f) = arr.first() else {
-            return Ok(());
-        };
         let size = f.get("size").and_then(Value::as_u64).unwrap_or(0);
         let realsz = f.get("realsz").and_then(Value::as_u64).unwrap_or(0);
         let nbbs = f.get("nbbs").and_then(Value::as_u64).unwrap_or(0);
@@ -2588,6 +2657,27 @@ impl RizinServer {
         Ok(())
     }
 
+    async fn enforce_decompile_guard(
+        &self,
+        suffix: &str,
+        which: &str,
+        force_decompile: bool,
+    ) -> Result<(), ErrorData> {
+        if force_decompile || !matches!(which, "auto" | "ghidra") {
+            return Ok(());
+        }
+        let Ok(Value::Array(arr)) = self
+            .cmdj_optional(&format!("afij{suffix}"), json!([]))
+            .await
+        else {
+            return Ok(());
+        };
+        let Some(f) = arr.first() else {
+            return Ok(());
+        };
+        Self::enforce_decompile_guard_from_info(f, suffix, which, force_decompile)
+    }
+
     /// Maximum `analysis.timeout` (seconds) enforced around automatic `af`
     /// fallback calls so unanalyzed functions cannot stall the session.
     const AUTO_AF_ANALYSIS_TIMEOUT_SECS: u64 = 20;
@@ -2596,14 +2686,18 @@ impl RizinServer {
     /// `afij{suffix}` returns empty, run `af{suffix}` once under a bounded
     /// `analysis.timeout` (restoring the previous setting afterward) and bump
     /// the session mutation revision so subsequent CFG checks and decompilers
-    /// see it.
-    async fn ensure_function_defined(&self, suffix: &str) -> bool {
-        let has_func = matches!(
-            self.cmdj_optional(&format!("afij{suffix}"), json!([])).await,
-            Ok(Value::Array(ref arr)) if !arr.is_empty()
-        );
-        if has_func {
-            return false;
+    /// see it. Returns `(auto_analyzed, afij_entry)` so callers reuse the
+    /// fetched function info without a second `afij` round-trip.
+    async fn ensure_function_defined(
+        &self,
+        suffix: &str,
+    ) -> Result<(bool, Option<Value>), ErrorData> {
+        if let Value::Array(arr) = self
+            .cmdj_optional(&format!("afij{suffix}"), json!([]))
+            .await?
+            && let Some(func) = arr.into_iter().next()
+        {
+            return Ok((false, Some(func)));
         }
         let prev_timeout = self
             .manager
@@ -2631,24 +2725,35 @@ impl RizinServer {
                 .await;
         }
         let af_cmd = format!("af{suffix}");
-        let af_ok = matches!(
-            self.manager.exec(&af_cmd).await,
-            Ok(out) if !out.status.is_failure()
-        );
+        let af_res = self.manager.exec(&af_cmd).await;
         if bounded && let Some(prev) = prev_timeout {
             let _ = self
                 .manager
                 .exec(&format!("e analysis.timeout={prev}"))
                 .await;
         }
+        let af_ok = match af_res {
+            Ok(out) => !out.status.is_failure(),
+            Err(
+                e @ (RizinError::CommandTimeout { .. }
+                | RizinError::Cancelled { .. }
+                | RizinError::SessionClosed
+                | RizinError::WorkerGone
+                | RizinError::Io(_)),
+            ) => return Err(e.to_error_data()),
+            Err(_) => false,
+        };
         if af_ok {
             self.manager.bump_mutation_rev().await;
-            return matches!(
-                self.cmdj_optional(&format!("afij{suffix}"), json!([])).await,
-                Ok(Value::Array(ref arr)) if !arr.is_empty()
-            );
+            if let Value::Array(arr) = self
+                .cmdj_optional(&format!("afij{suffix}"), json!([]))
+                .await?
+            {
+                let func = arr.into_iter().next();
+                return Ok((func.is_some(), func));
+            }
         }
-        false
+        Ok((false, None))
     }
 
     async fn decompile_one(&self, req: DecompileRequest<'_>) -> Result<(String, Value), ErrorData> {
@@ -2724,116 +2829,157 @@ impl RizinServer {
             return Ok((cached.full_text, meta));
         }
 
-        let auto_analyzed = self.ensure_function_defined(suffix).await;
-        self.enforce_decompile_guard(suffix, which, force_decompile)
-            .await?;
+        let (auto_analyzed, func_info) = self.ensure_function_defined(suffix).await?;
+        if let Some(ref info) = func_info {
+            Self::enforce_decompile_guard_from_info(info, suffix, which, force_decompile)?;
+        }
 
         // When `[L:n][0xaddr]| ` prefixes are requested and rz-ghidra is an
-        // eligible engine, prefer annotated `pdgj` (byte-offset -> line mapping)
-        // or `pdgo` (line-offset prefix) before falling back to plain decompile.
+        // eligible engine, prefer annotated `pdgj` (native RPC `cmdj` + v1
+        // precomputed `lines` array when available) or `pdgo` before falling
+        // back to plain decompile. Timeouts, cancellations, transport errors,
+        // and rz-ghidra guardrail/interrupt/error responses propagate directly
+        // instead of cascading 3x through `pdgj` -> `pdgo` -> `pdg`.
         if include_prefix && matches!(which, "auto" | "ghidra") {
             let pdgj_cmd = format!("pdgj{suffix}");
-            if let Ok(out) = self.manager.exec(&pdgj_cmd).await
-                && let Ok(checked) = crate::backend::check(&pdgj_cmd, out)
-                && let Ok(val) = crate::backend::parse_json(&pdgj_cmd, &checked)
-                && let Some(code) = val.get("code").and_then(Value::as_str)
-                && !code.trim().is_empty()
+            let (out, parsed_data) = self.manager.cmdj_raw(&pdgj_cmd).await.mcp()?;
+            let val = parsed_data.or_else(|| {
+                let trimmed = out.output.trim();
+                (!trimmed.is_empty())
+                    .then(|| serde_json::from_str::<Value>(trimmed).ok())
+                    .flatten()
+            });
+            if let Some(ref val) = val
+                && let Some(err) = classify_pdgj_error(&pdgj_cmd, val)
             {
-                let anns = val
-                    .get("annotations")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let (_, warnings) = strip_rz_ghidra_warnings(code);
-                let (full_rendered, _, _, _) =
-                    format_decompile_annotated(code, anns, None, None, true);
-                if let Some(key) = cache_key {
-                    self.manager
-                        .put_cached_decompile(
-                            key,
-                            CachedDecompile {
-                                engine: "ghidra".to_string(),
-                                full_text: full_rendered.clone(),
-                                skipped: json!({}),
-                                warnings: warnings.clone(),
-                            },
-                        )
-                        .await;
-                }
-                let (rendered, total, rs, re) =
-                    format_decompile_lines(&full_rendered, start_line, end_line, false);
-                let mut meta = json!({
-                    "decompiler": "ghidra",
-                    "skipped": {},
-                    "total_lines": total,
-                    "start_line": rs,
-                    "end_line": re,
-                    "include_line_prefix": true,
-                });
-                if auto_analyzed {
-                    meta["auto_analyzed"] = json!(true);
-                }
-                if re < total {
-                    meta["truncated"] = json!(true);
-                }
-                if !warnings.is_empty() {
-                    meta["warnings"] = json!(warnings);
-                }
-                if include_callees {
-                    let callees = self.collect_callees(suffix).await;
-                    if !callees.is_empty() {
-                        meta["callees"] = json!(callees);
-                    }
-                }
-                return Ok((rendered, meta));
+                return Err(err);
             }
+            if out.status != CmdStatus::NonExistingCmd {
+                if out.status.is_failure() {
+                    if let Some(err) =
+                        classify_decompiler_messages(&pdgj_cmd, "ghidra", out.status, &out.messages)
+                    {
+                        return Err(err);
+                    }
+                    return Err(RizinError::CommandFailed {
+                        cmd: pdgj_cmd,
+                        status: out.status,
+                        detail: out.detail(),
+                    }
+                    .to_error_data());
+                }
+                if let Some(ref val) = val
+                    && let Some((full_rendered, warnings)) = render_pdgj_prefixed(val)
+                {
+                    if let Some(key) = cache_key {
+                        self.manager
+                            .put_cached_decompile(
+                                key,
+                                CachedDecompile {
+                                    engine: "ghidra".to_string(),
+                                    full_text: full_rendered.clone(),
+                                    skipped: json!({}),
+                                    warnings: warnings.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                    let (rendered, total, rs, re) =
+                        format_decompile_lines(&full_rendered, start_line, end_line, false);
+                    let mut meta = json!({
+                        "decompiler": "ghidra",
+                        "skipped": {},
+                        "total_lines": total,
+                        "start_line": rs,
+                        "end_line": re,
+                        "include_line_prefix": true,
+                    });
+                    if auto_analyzed {
+                        meta["auto_analyzed"] = json!(true);
+                    }
+                    if re < total {
+                        meta["truncated"] = json!(true);
+                    }
+                    if !warnings.is_empty() {
+                        meta["warnings"] = json!(warnings);
+                    }
+                    if include_callees {
+                        let callees = self.collect_callees(suffix).await;
+                        if !callees.is_empty() {
+                            meta["callees"] = json!(callees);
+                        }
+                    }
+                    return Ok((rendered, meta));
+                }
+                if let Some(err) =
+                    classify_decompiler_messages(&pdgj_cmd, "ghidra", out.status, &out.messages)
+                {
+                    return Err(err);
+                }
+            }
+
             let pdgo_cmd = format!("pdgo{suffix}");
-            if let Ok(out) = self.manager.exec(&pdgo_cmd).await
-                && let Ok(checked) = crate::backend::check(&pdgo_cmd, out)
-                && !checked.output.trim().is_empty()
-            {
-                let (clean_pdgo, warnings) = strip_rz_ghidra_warnings(&checked.output);
-                let (full_rendered, _, _, _) =
-                    format_decompile_lines(&clean_pdgo, None, None, true);
-                if let Some(key) = cache_key {
-                    self.manager
-                        .put_cached_decompile(
-                            key,
-                            CachedDecompile {
-                                engine: "ghidra".to_string(),
-                                full_text: full_rendered.clone(),
-                                skipped: json!({}),
-                                warnings: warnings.clone(),
-                            },
-                        )
-                        .await;
+            let pdgo_out = self.manager.exec(&pdgo_cmd).await.mcp()?;
+            match crate::backend::check(&pdgo_cmd, pdgo_out) {
+                Ok(checked) if !checked.output.trim().is_empty() => {
+                    let (clean_pdgo, warnings) = strip_rz_ghidra_warnings(&checked.output);
+                    let (full_rendered, _, _, _) =
+                        format_decompile_lines(&clean_pdgo, None, None, true);
+                    if let Some(key) = cache_key {
+                        self.manager
+                            .put_cached_decompile(
+                                key,
+                                CachedDecompile {
+                                    engine: "ghidra".to_string(),
+                                    full_text: full_rendered.clone(),
+                                    skipped: json!({}),
+                                    warnings: warnings.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                    let (rendered, total, rs, re) =
+                        format_decompile_lines(&full_rendered, start_line, end_line, false);
+                    let mut meta = json!({
+                        "decompiler": "ghidra",
+                        "skipped": {},
+                        "total_lines": total,
+                        "start_line": rs,
+                        "end_line": re,
+                        "include_line_prefix": true,
+                    });
+                    if auto_analyzed {
+                        meta["auto_analyzed"] = json!(true);
+                    }
+                    if re < total {
+                        meta["truncated"] = json!(true);
+                    }
+                    if !warnings.is_empty() {
+                        meta["warnings"] = json!(warnings);
+                    }
+                    if include_callees {
+                        let callees = self.collect_callees(suffix).await;
+                        if !callees.is_empty() {
+                            meta["callees"] = json!(callees);
+                        }
+                    }
+                    return Ok((rendered, meta));
                 }
-                let (rendered, total, rs, re) =
-                    format_decompile_lines(&full_rendered, start_line, end_line, false);
-                let mut meta = json!({
-                    "decompiler": "ghidra",
-                    "skipped": {},
-                    "total_lines": total,
-                    "start_line": rs,
-                    "end_line": re,
-                    "include_line_prefix": true,
-                });
-                if auto_analyzed {
-                    meta["auto_analyzed"] = json!(true);
-                }
-                if re < total {
-                    meta["truncated"] = json!(true);
-                }
-                if !warnings.is_empty() {
-                    meta["warnings"] = json!(warnings);
-                }
-                if include_callees {
-                    let callees = self.collect_callees(suffix).await;
-                    if !callees.is_empty() {
-                        meta["callees"] = json!(callees);
+                Ok(checked) => {
+                    if let Some(err) = classify_decompiler_messages(
+                        &pdgo_cmd,
+                        "ghidra",
+                        checked.status,
+                        &checked.messages,
+                    ) {
+                        return Err(err);
                     }
                 }
-                return Ok((rendered, meta));
+                Err(RizinError::CommandFailed {
+                    status: CmdStatus::NonExistingCmd,
+                    ..
+                }) => {}
+                Err(e) => return Err(e.to_error_data()),
             }
         }
 
@@ -3353,15 +3499,15 @@ impl RizinServer {
                 t.parse::<u64>().ok()
             }
         });
-        let bytes = if let Some(addr) = numeric_addr
+        let (bytes, mapped) = if let Some(addr) = numeric_addr
             && (count as usize) <= crate::rpc::RPC_MAX_IO_BYTES
-            && let Some(raw) = self
+            && let Some(res) = self
                 .manager
-                .try_io_read(None, addr, count as usize)
+                .try_io_read_mapped(None, addr, count as usize)
                 .await
                 .mcp()?
         {
-            raw
+            (res.data, res.mapped)
         } else {
             let suffix = at_suffix(&p.at).mcp()?;
             let hex = self
@@ -3369,18 +3515,22 @@ impl RizinServer {
                 .cmd(&format!("p8 {count}{suffix}"))
                 .await
                 .mcp()?;
-            parse_hex_bytes(hex.trim()).mcp()?
+            (parse_hex_bytes(hex.trim()).mcp()?, None)
         };
         let data = match encoding.as_str() {
             "hex" => to_hex(&bytes),
             "base64" => BASE64.encode(&bytes),
             _ => unreachable!(),
         };
-        Ok(self.json_result(json!({
+        let mut resp = json!({
             "length": bytes.len(),
             "encoding": encoding,
             "data": data,
-        })))
+        });
+        if let Some(m) = mapped {
+            resp["mapped"] = json!(m);
+        }
+        Ok(self.json_result(resp))
     }
 
     /// Per-instruction analysis (`aoj`).
@@ -5679,6 +5829,160 @@ fn split_resource_uri(uri: &str) -> Result<(&str, Option<String>), ErrorData> {
 // Result helpers
 // ---------------------------------------------------------------------------
 
+/// Inspect a parsed `pdgj` JSON payload for `rz-ghidra` structured error
+/// responses (`guardrail: true`, `interrupted: true`, or non-empty `errors: [...]`),
+/// returning a structured [`ErrorData`] so `decompile_one` propagates it directly
+/// instead of cascading through `pdgo` and `pdg`.
+fn classify_pdgj_error(cmd: &str, val: &Value) -> Option<ErrorData> {
+    let errors: Vec<String> = val
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let guardrail_flag = val
+        .get("guardrail")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let interrupted_flag = val
+        .get("interrupted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let guardrail = guardrail_flag || errors.iter().any(|e| e.contains("ghidra.max_bbs"));
+    let interrupted = interrupted_flag
+        || errors
+            .iter()
+            .any(|e| e.contains("Decompilation interrupted"));
+
+    if !guardrail && !interrupted && errors.is_empty() {
+        return None;
+    }
+
+    let detail = if errors.is_empty() {
+        if guardrail {
+            "rz-ghidra guardrail triggered".to_string()
+        } else {
+            "rz-ghidra decompilation interrupted".to_string()
+        }
+    } else {
+        errors.join("\n")
+    };
+    let data = Some(json!({
+        "command": cmd,
+        "decompiler": "ghidra",
+        "guardrail": guardrail,
+        "interrupted": interrupted,
+        "errors": errors,
+    }));
+
+    if guardrail {
+        Some(ErrorData::invalid_params(detail, data))
+    } else if interrupted {
+        Some(ErrorData::new(
+            crate::error::REQUEST_CANCELLED,
+            detail,
+            data,
+        ))
+    } else {
+        Some(ErrorData::new(crate::error::COMMAND_FAILED, detail, data))
+    }
+}
+
+/// Inspect stderr/diagnostic messages from an empty-output decompiler command
+/// (`pdgj`, `pdgo`, `pdg`, `pdd`) so `rz-ghidra` guardrail/interrupt/error
+/// diagnostics are surfaced directly rather than silently cascading.
+fn classify_decompiler_messages(
+    cmd: &str,
+    engine: &str,
+    status: CmdStatus,
+    messages: &[String],
+) -> Option<ErrorData> {
+    let guardrail = messages.iter().any(|m| m.contains("ghidra.max_bbs"));
+    let interrupted = messages
+        .iter()
+        .any(|m| m.contains("Decompilation interrupted"));
+    let has_error = messages
+        .iter()
+        .any(|m| m.starts_with("ERROR") || m.contains("Ghidra Decompiler Error"));
+
+    if !guardrail && !interrupted && !has_error {
+        return None;
+    }
+    let detail = messages.join("\n");
+    let data = Some(json!({
+        "command": cmd,
+        "decompiler": engine,
+        "status": status,
+        "guardrail": guardrail,
+        "interrupted": interrupted,
+        "detail": detail,
+    }));
+    if guardrail {
+        Some(ErrorData::invalid_params(detail, data))
+    } else if interrupted {
+        Some(ErrorData::new(
+            crate::error::REQUEST_CANCELLED,
+            detail,
+            data,
+        ))
+    } else {
+        Some(
+            RizinError::CommandFailed {
+                cmd: cmd.to_string(),
+                status,
+                detail,
+            }
+            .to_error_data(),
+        )
+    }
+}
+
+/// Render a successful `pdgj` JSON payload into `[L:n][0xaddr]| ...` text and
+/// deduplicated `rz-ghidra` warnings, preferring `pdgj` v1's precomputed
+/// `lines` array when present and falling back to v0 `code` + `annotations`.
+fn render_pdgj_prefixed(val: &Value) -> Option<(String, Vec<String>)> {
+    if let Some(lines) = val.get("lines").and_then(Value::as_array)
+        && !lines.is_empty()
+        && lines
+            .iter()
+            .all(|l| l.is_object() && l.get("text").and_then(Value::as_str).is_some())
+    {
+        let warnings = if let Some(code) = val.get("code").and_then(Value::as_str) {
+            strip_rz_ghidra_warnings(code).1
+        } else {
+            let joined = lines
+                .iter()
+                .filter_map(|l| l.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            strip_rz_ghidra_warnings(&joined).1
+        };
+        let (full_rendered, _, _, _) = format_decompile_v1_lines(lines, None, None, true);
+        if !full_rendered.trim().is_empty() {
+            return Some((full_rendered, warnings));
+        }
+    }
+
+    let code = val.get("code").and_then(Value::as_str)?;
+    if code.trim().is_empty() {
+        return None;
+    }
+    let anns = val
+        .get("annotations")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let (_, warnings) = strip_rz_ghidra_warnings(code);
+    let (full_rendered, _, _, _) = format_decompile_annotated(code, anns, None, None, true);
+    Some((full_rendered, warnings))
+}
+
 /// Find the string entry in `table` (`(vaddr, size, entry)`) whose half-open
 /// range `[start, start + size)` contains `addr`, without overflowing `u64`.
 fn find_string_in_table<'a>(
@@ -6171,5 +6475,532 @@ mod tests {
         assert!(core_ro.get_tool("command").is_none());
         assert!(core_ro.get_tool("hexdump").is_none());
         assert!(core_ro.get_tool("open_file").is_some());
+    }
+
+    #[test]
+    fn classify_pdgj_error_handles_guardrail_interrupt_and_errors() {
+        // v1 guardrail response
+        let g = classify_pdgj_error(
+            "pdgj @ 0x1000",
+            &json!({
+                "schema_version": 1,
+                "guardrail": true,
+                "interrupted": false,
+                "errors": ["Ghidra Decompiler Error: Function exceeds ghidra.max_bbs limit (900 > 400)"]
+            }),
+        )
+        .expect("guardrail must return error");
+        assert_eq!(g.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(g.data.as_ref().unwrap()["guardrail"], true);
+
+        // v0 guardrail response (no schema_version/guardrail bool, only errors[])
+        let g0 = classify_pdgj_error(
+            "pdgj @ 0x1000",
+            &json!({
+                "errors": ["Ghidra Decompiler Error: Function exceeds ghidra.max_bbs limit (900 > 400)"]
+            }),
+        )
+        .expect("v0 guardrail must return error");
+        assert_eq!(g0.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(g0.data.as_ref().unwrap()["guardrail"], true);
+
+        // v1 interrupted response
+        let intr = classify_pdgj_error(
+            "pdgj @ 0x1000",
+            &json!({
+                "schema_version": 1,
+                "guardrail": false,
+                "interrupted": true,
+                "errors": ["Ghidra Decompiler Error: Decompilation interrupted"]
+            }),
+        )
+        .expect("interrupted must return error");
+        assert_eq!(intr.code, crate::error::REQUEST_CANCELLED);
+        assert_eq!(intr.data.as_ref().unwrap()["interrupted"], true);
+
+        // Generic errors array
+        let generic = classify_pdgj_error(
+            "pdgj @ 0x1000",
+            &json!({
+                "errors": ["Ghidra Decompiler Error: No function at this offset"]
+            }),
+        )
+        .expect("errors[] must return error");
+        assert_eq!(generic.code, crate::error::COMMAND_FAILED);
+
+        // Successful v1 & v0 payloads return None
+        assert!(
+            classify_pdgj_error(
+                "pdgj @ 0x1000",
+                &json!({
+                    "schema_version": 1,
+                    "code": "int main(void) { return 0; }\n",
+                    "lines": [{ "line": 1, "offset": 0x1000u64, "text": "int main(void) { return 0; }" }],
+                    "annotations": []
+                })
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn render_pdgj_prefixed_uses_v1_lines_and_falls_back_to_v0() {
+        let v1 = json!({
+            "schema_version": 1,
+            "code": "// WARNING: [rz-ghidra] demo warn\nint f(void) {\n    return 1;\n}\n",
+            "lines": [
+                { "line": 1, "offset": Value::Null, "text": "// WARNING: [rz-ghidra] demo warn" },
+                { "line": 2, "offset": 0x401000u64, "text": "int f(void) {" },
+                { "line": 3, "offset": 0x401004u64, "text": "    return 1;" },
+                { "line": 4, "offset": Value::Null, "text": "}" }
+            ],
+            "annotations": []
+        });
+        let (rendered, warns) = render_pdgj_prefixed(&v1).expect("v1 render");
+        assert_eq!(warns, vec!["demo warn".to_string()]);
+        assert!(
+            rendered.contains("[L:2][0x401000]| int f(void) {\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("[L:3][0x401004]|     return 1;\n"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("[L:4]| }\n"), "{rendered}");
+
+        let v0 = json!({
+            "code": "int g(void) {\n    return 2;\n}\n",
+            "annotations": [{ "type": "offset", "start": 18u64, "end": 27u64, "offset": 0x402000u64 }]
+        });
+        let (rendered0, warns0) = render_pdgj_prefixed(&v0).expect("v0 render");
+        assert!(warns0.is_empty());
+        assert!(
+            rendered0.contains("[L:2][0x402000]|     return 2;\n"),
+            "{rendered0}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn decompile_one_does_not_cascade_on_pdgj_guardrail_or_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rizin-mcp-mock-decompile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("cmds.log");
+        let script = dir.join("fake_rizin.sh");
+        // Pipe mock that records every command to `cmds.log`, answers `afij` with a
+        // small function, and answers `pdgj` with a guardrail JSON response.
+        // If `decompile_one` erroneously cascaded to `pdgo` or `pdg`, `cmds.log`
+        // would contain them.
+        let body = format!(
+            r#"#!/bin/sh
+printf '\0'
+while IFS= read -r cmd; do
+  if [ "$cmd" = "_sj" ]; then
+    printf '{{"status":"OK"}}\0'
+    continue
+  fi
+  printf '%s\n' "$cmd" >> "{log}"
+  case "$cmd" in
+    ij)
+      printf '{{"core":{{"file":"mock"}},"bin":{{"bits":64}}}}\0'
+      ;;
+    afij*)
+      printf '[{{"offset":4096,"name":"big_fn","size":100,"realsz":100,"nbbs":10,"edges":12}}]\0'
+      ;;
+    pdgj*)
+      printf '{{"schema_version":1,"guardrail":true,"interrupted":false,"errors":["Ghidra Decompiler Error: Function exceeds ghidra.max_bbs limit (900 > 400)"]}}\0'
+      ;;
+    *)
+      printf '\0'
+      ;;
+  esac
+done
+"#,
+            log = log_file.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let server = RizinServer::new(ServerConfig {
+            transport: crate::config::Transport::Pipe,
+            rizin_binary: script.to_string_lossy().into_owned(),
+            startup_timeout: std::time::Duration::from_secs(5),
+            command_timeout: std::time::Duration::from_secs(5),
+            ..Default::default()
+        });
+        server
+            .manager()
+            .open("malloc://64", AnalysisLevel::None, false)
+            .await
+            .expect("open mock session");
+
+        let err = server
+            .decompile_one(DecompileRequest {
+                suffix: " @ 0x1000",
+                which: "auto",
+                start_line: None,
+                end_line: None,
+                include_prefix: true,
+                include_callees: false,
+                force_decompile: false,
+            })
+            .await
+            .expect_err("guardrail must fail");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(err.data.as_ref().unwrap()["guardrail"], true);
+
+        let recorded = std::fs::read_to_string(&log_file).unwrap();
+        let afij_count = recorded.lines().filter(|l| l.starts_with("afij")).count();
+        assert_eq!(
+            afij_count, 1,
+            "afij must be deduplicated to 1 call, log:\n{recorded}"
+        );
+        assert!(
+            recorded.lines().any(|l| l.starts_with("pdgj")),
+            "expected pdgj in log:\n{recorded}"
+        );
+        assert!(
+            !recorded
+                .lines()
+                .any(|l| l.starts_with("pdgo") || l.starts_with("pdg ") || l == "pdg"),
+            "must NOT cascade to pdgo/pdg after guardrail error, log:\n{recorded}"
+        );
+
+        let _ = server.manager().close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn decompile_one_does_not_cascade_on_pdgj_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rizin-mcp-mock-timeout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("cmds.log");
+        let script = dir.join("fake_rizin_timeout.sh");
+        let body = format!(
+            r#"#!/bin/sh
+printf '\0'
+while IFS= read -r cmd; do
+  if [ "$cmd" = "_sj" ]; then
+    printf '{{"status":"OK"}}\0'
+    continue
+  fi
+  printf '%s\n' "$cmd" >> "{log}"
+  case "$cmd" in
+    ij)
+      printf '{{"core":{{"file":"mock"}},"bin":{{"bits":64}}}}\0'
+      ;;
+    afij*)
+      printf '[{{"offset":4096,"name":"slow_fn","size":100,"realsz":100,"nbbs":10,"edges":12}}]\0'
+      ;;
+    pdgj*)
+      sleep 10
+      printf '\0'
+      ;;
+    *)
+      printf '\0'
+      ;;
+  esac
+done
+"#,
+            log = log_file.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let server = RizinServer::new(ServerConfig {
+            transport: crate::config::Transport::Pipe,
+            rizin_binary: script.to_string_lossy().into_owned(),
+            startup_timeout: std::time::Duration::from_secs(5),
+            command_timeout: std::time::Duration::from_secs(1),
+            ..Default::default()
+        });
+        server
+            .manager()
+            .open("malloc://64", AnalysisLevel::None, false)
+            .await
+            .expect("open mock session");
+
+        let err = server
+            .decompile_one(DecompileRequest {
+                suffix: " @ 0x1000",
+                which: "auto",
+                start_line: None,
+                end_line: None,
+                include_prefix: true,
+                include_callees: false,
+                force_decompile: false,
+            })
+            .await
+            .expect_err("timeout must fail");
+        assert!(
+            err.message.contains("timed out"),
+            "expected timeout error, got: {}",
+            err.message
+        );
+
+        let recorded = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            !recorded
+                .lines()
+                .any(|l| l.starts_with("pdgo") || l.starts_with("pdg ") || l == "pdg"),
+            "must NOT cascade to pdgo/pdg after timeout, log:\n{recorded}"
+        );
+
+        let _ = server.manager().close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(unix, feature = "sqlite"))]
+    #[tokio::test]
+    async fn rpc_wire_optimizations_projection_streaming_batch_and_mapped_io() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "rizin-mcp-mock-rpc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("rpc.jsonl");
+        let script = dir.join("fake_rizin_rpc.py");
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import base64, json, sys
+
+LOG = {log:?}
+
+def send(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(raw)}}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+
+def recv():
+    headers = b""
+    while b"\r\n\r\n" not in headers:
+        ch = sys.stdin.buffer.read(1)
+        if not ch:
+            return None
+        headers += ch
+    length = 0
+    for line in headers.decode("ascii").splitlines():
+        if line.lower().startswith("content-length:"):
+            length = int(line.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(length).decode("utf-8"))
+
+while True:
+    req = recv()
+    if req is None:
+        break
+    with open(LOG, "a") as lf:
+        lf.write(json.dumps(req) + "\n")
+    rid = req.get("id")
+    m = req.get("method")
+    p = req.get("params") or {{}}
+    if m == "ping":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"pong":True,"version":"0.10.0-mock","capabilities":["batch","io.read","io.write","timeout","diagnostics","suggestions","cmdj.paginate","stream"]}}}})
+    elif m == "quit":
+        break
+    elif m == "batch":
+        cmds = p.get("cmds", [])
+        results = []
+        for c in cmds:
+            if c.startswith("fd @ 0x"):
+                addr = c.split("@ ", 1)[1]
+                results.append({{"status":0,"status_str":"OK","output":f"sym.fn_{{addr}}\n"}})
+            else:
+                results.append({{"status":0,"status_str":"OK","output":""}})
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"results":results,"executed":len(results),"stopped_on_error":False}}}})
+    elif m == "io.read":
+        addr = p["addr"]
+        sz = p["size"]
+        mapped = addr < 0x10000
+        data = (b"\x41" * sz) if mapped else (b"\xff" * sz)
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"addr":addr,"size":sz,"mapped":mapped,"data_b64":base64.b64encode(data).decode("ascii")}}}})
+    elif m == "cmdj":
+        cmd = p.get("cmd", "")
+        if cmd == "ij":
+            send({{"jsonrpc":"2.0","id":rid,"result":{{"status":0,"status_str":"OK","json_valid":True,"data":{{"core":{{"file":"mock"}},"bin":{{"bits":64}}}}}}}})
+        elif cmd == "aflj":
+            full = [
+                {{"offset":0x1000,"name":"user_main","size":64,"realsz":64,"nbbs":2,"edges":1,"cc":1,"ninstrs":10,"nargs":0,"nlocals":0,"signature":"void user_main(void)","calltype":"amd64","is-lib":False,"callrefs":[{{"to":0x2000}}]}},
+                {{"offset":0x2000,"name":"flirt_memcpy","size":32,"realsz":32,"nbbs":1,"edges":0,"cc":1,"ninstrs":5,"nargs":3,"nlocals":0,"signature":"void *flirt_memcpy()","calltype":"amd64","is-lib":True,"callrefs":[]}},
+                {{"offset":0x3000,"name":"user_helper","size":48,"realsz":48,"nbbs":2,"edges":2,"cc":2,"ninstrs":8,"nargs":1,"nlocals":1,"signature":"int user_helper(int)","calltype":"amd64","is_lib":False,"callrefs":[]}},
+            ]
+            off = p.get("offset", 0)
+            lim = p.get("limit", 0)
+            fields = p.get("fields")
+            sliced = full[off : off + lim] if lim else full[off:]
+            if fields:
+                sliced = [{{k: v for k, v in item.items() if k in fields}} for item in sliced]
+            if p.get("stream"):
+                if sliced:
+                    send({{"jsonrpc":"2.0","method":"rizin.chunk","params":{{"request_id":rid,"seq":0,"offset":off,"count":len(sliced),"data":sliced}}}})
+                send({{"jsonrpc":"2.0","id":rid,"result":{{"status":0,"status_str":"OK","streamed":True,"chunks":1 if sliced else 0,"truncated":(off + len(sliced)) < len(full),"page":{{"offset":off,"total":len(full),"returned":len(sliced),"has_more":(off + len(sliced)) < len(full),"next_offset":off + len(sliced)}},"json_valid":True,"data":[]}}}})
+            else:
+                send({{"jsonrpc":"2.0","id":rid,"result":{{"status":0,"status_str":"OK","truncated":(off + len(sliced)) < len(full),"page":{{"offset":off,"total":len(full),"returned":len(sliced),"has_more":(off + len(sliced)) < len(full),"next_offset":off + len(sliced)}},"json_valid":True,"data":sliced}}}})
+        elif cmd.startswith("afxj"):
+            send({{"jsonrpc":"2.0","id":rid,"result":{{"status":0,"status_str":"OK","json_valid":True,"data":[{{"type":"CALL","to":0x2000}},{{"type":"CALL","to":0x3000}}]}}}})
+        else:
+            send({{"jsonrpc":"2.0","id":rid,"result":{{"status":0,"status_str":"OK","json_valid":True,"data":[]}}}})
+    else:
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"status":0,"status_str":"OK","output":""}}}})
+"#,
+            log = log_file.to_string_lossy()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let server = RizinServer::new(ServerConfig {
+            transport: crate::config::Transport::Rpc,
+            rizin_binary: script.to_string_lossy().into_owned(),
+            startup_timeout: std::time::Duration::from_secs(5),
+            command_timeout: std::time::Duration::from_secs(5),
+            ..Default::default()
+        });
+        server
+            .manager()
+            .open("malloc://64", AnalysisLevel::None, false)
+            .await
+            .expect("open mock rpc session");
+
+        // 1. sql_query syncs `functions` using RPC `fields` projection + `stream: true` and populates `is_lib`.
+        let sql = server
+            .manager()
+            .sql_query(
+                &["SELECT name, is_lib FROM functions ORDER BY addr".into()],
+                50,
+                false,
+                true,
+            )
+            .await
+            .expect("sql_query over mock rpc");
+        assert_eq!(sql["row_count"], 3);
+        assert_eq!(sql["rows"][0], json!(["user_main", 0]));
+        assert_eq!(sql["rows"][1], json!(["flirt_memcpy", 1]));
+        assert_eq!(sql["rows"][2], json!(["user_helper", 0]));
+
+        // 2. list_functions uses server-side offset/limit pagination while preserving exact envelope.
+        let page = server
+            .list_functions(Parameters(PageParams {
+                offset: Some(1),
+                limit: Some(1),
+            }))
+            .await
+            .expect("list_functions");
+        let sc = page.structured_content.unwrap();
+        assert_eq!(sc["total"], 3);
+        assert_eq!(sc["offset"], 1);
+        assert_eq!(sc["returned"], 1);
+        assert_eq!(sc["truncated"], true);
+        assert_eq!(sc["next_offset"], 2);
+        assert_eq!(sc["items"][0]["name"], "flirt_memcpy");
+        assert!(
+            sc["items"][0].get("callrefs").is_some(),
+            "list_functions must preserve all aflj fields"
+        );
+
+        // 3. collect_callees batches `fd @ 0x...` lookups in one RPC `batch` call.
+        let callees = server.collect_callees(" @ 0x1000").await;
+        assert_eq!(callees.len(), 2);
+        assert_eq!(callees[0]["name"], "sym.fn_0x2000");
+        assert_eq!(callees[1]["name"], "sym.fn_0x3000");
+
+        // 4. read_bytes surfaces `mapped` from native RPC `io.read`.
+        let rb_mapped = server
+            .read_bytes(Parameters(ReadBytesParams {
+                at: Some("0x100".into()),
+                count: Some(2),
+                encoding: Some("hex".into()),
+            }))
+            .await
+            .expect("read_bytes mapped")
+            .structured_content
+            .unwrap();
+        assert_eq!(rb_mapped["data"], "4141");
+        assert_eq!(rb_mapped["mapped"], true);
+
+        let rb_unmapped = server
+            .read_bytes(Parameters(ReadBytesParams {
+                at: Some("0x20000".into()),
+                count: Some(2),
+                encoding: Some("hex".into()),
+            }))
+            .await
+            .expect("read_bytes unmapped")
+            .structured_content
+            .unwrap();
+        assert_eq!(rb_unmapped["data"], "ffff");
+        assert_eq!(rb_unmapped["mapped"], false);
+
+        // Verify wire requests recorded in rpc.jsonl.
+        let wire: Vec<Value> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let aflj_reqs: Vec<&Value> = wire
+            .iter()
+            .filter(|r| r["method"] == "cmdj" && r["params"]["cmd"] == "aflj")
+            .collect();
+        assert_eq!(
+            aflj_reqs.len(),
+            2,
+            "expected 2 aflj calls (sqlite + list_functions)"
+        );
+        // 1st aflj (SqliteMirror): projected fields (no callrefs!) + stream=true.
+        assert_eq!(aflj_reqs[0]["params"]["stream"], true);
+        let proj = aflj_reqs[0]["params"]["fields"]
+            .as_array()
+            .expect("fields projection");
+        assert!(proj.iter().any(|f| f == "is-lib"));
+        assert!(!proj.iter().any(|f| f == "callrefs"));
+        // 2nd aflj (list_functions): offset=1, limit=1, stream=true, no field stripping.
+        assert_eq!(aflj_reqs[1]["params"]["offset"], 1);
+        assert_eq!(aflj_reqs[1]["params"]["limit"], 1);
+        assert_eq!(aflj_reqs[1]["params"]["stream"], true);
+        assert!(aflj_reqs[1]["params"].get("fields").is_none());
+        // Batch call for fd lookups in collect_callees.
+        assert!(
+            wire.iter().any(|r| {
+                r["method"] == "batch"
+                    && r["params"]["cmds"]
+                        .as_array()
+                        .is_some_and(|c| c == &[json!("fd @ 0x2000"), json!("fd @ 0x3000")])
+            }),
+            "expected single batch RPC call for collect_callees fd lookups"
+        );
+
+        let _ = server.manager().close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
